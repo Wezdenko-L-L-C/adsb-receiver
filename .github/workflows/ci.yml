@@ -271,6 +271,20 @@ jobs:
       - name: node --test release/test.mjs
         run: node --test release/test.mjs
 
+  # scripts/: hand-run tools that are never released. Private build repo only, as release-tests is.
+  scripts-tests:
+    if: github.repository == 'Wezdenko-L-L-C/adsb-receiver-build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: shellcheck and the unit tests of scripts/
+        run: |
+          set -euo pipefail
+          shellcheck scripts/*.sh
+          python3 -m unittest discover -s scripts -v
+
   # PLAN §9g: both rigs track `stable`, which only this job advances, and only to a
   # commit on main that passed every check above. GITHUB_TOKEN is the only write credential, and
   # it lives in GitHub, not on a rig. A push made with it starts no new workflow run. A plain push

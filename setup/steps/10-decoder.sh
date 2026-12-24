@@ -5,7 +5,9 @@
 # defaults, and tar1090 at a pinned commit, served by lighttpd. BUILD.md §7 and
 # §8 step 1; PLAN §9j.
 #
-# Shared by both rigs, so it reads no station.yml and asserts no role.
+# Shared by both rigs, so it asserts no role. The install reads one key of
+# station.yml, dongles.adsb, the 1090 stick's serial, and compares the other
+# dongles values with it (choose_readsb_device). The verify reads none.
 #
 #   setup/steps/10-decoder.sh            install, then verify
 #   setup/steps/10-decoder.sh --verify   verify only
@@ -20,7 +22,10 @@
 #   - The unit and /etc/default/readsb: readsb's debian/readsb.service and
 #     debian/readsb.default at the pin: identical to upstream's apart from the
 #     rendered header comment (the bodies were diffed against the Pi's files
-#     and the pin's debian/ copies on 2026-10-04). `--device 0`, as ran.
+#     and the pin's debian/ copies on 2026-10-04).
+#     ⚠️ Since 2026-12-23 `--device` is the stick's serial, from station.yml's
+#     dongles.adsb; `--device 0`, upstream's, only for a lone stick
+#     without that serial, or with no stick in. Why, in choose_readsb_device.
 #     ⚠️ Since 2026-10-10 /etc/default/readsb differs from upstream's in
 #     NET_OPTIONS too: readsb's sockets bind to loopback, and its input
 #     listeners are off (ruled 2026-10-10). Since 2026-10-27 NET_OPTIONS
@@ -59,11 +64,13 @@
 #
 # ⛔ The verify never stops readsb. It reads the files readsb writes.
 # ⛔ No verify opens the stick; readsb is the only opener. This verify reads
-#    readsb's own open of the stick from its journal: the tuner, the V4 line
-#    and the EEPROM strings. The tuner/V4/counterfeit table lives here now,
-#    moved from 00-drivers on 2026-10-05 (ruled on fable-architect's
-#    call). It informs and never gates: its odd combinations warn, and the
-#    step passes on streaming (ruled 2026-10-05).
+#    readsb's own open of the stick from its journal: its serial, the tuner,
+#    the V4 line and the EEPROM strings. The serial fails the step when it is
+#    not the one selected (check_opened_serial), and so does a selection the
+#    sticks on USB make ambiguous (check_selection). The tuner/V4/counterfeit
+#    table lives here now, moved from 00-drivers on 2026-10-05 (ruled on
+#    fable-architect's call). That table informs and never gates: its odd
+#    combinations warn, and do not fail the step (ruled 2026-10-05).
 
 set -euo pipefail
 # shellcheck source=setup/lib.sh
@@ -104,6 +111,10 @@ UNIT_FILE=/etc/systemd/system/readsb.service
 #    undo creation inside an existing step (PLAN §9f).
 DROPIN=/etc/systemd/system/readsb.service.d/adsb-receiver.conf
 DEFAULTS=/etc/default/readsb
+# Every USB device, in sysfs (sdr_on_usb, scan_sticks).
+USB_DEVICES=/sys/bus/usb/devices
+# readsb's --device value: set by choose_readsb_device, rendered by render_readsb.
+READSB_DEVICE=
 JSON_DIR=/run/readsb
 TAR1090_DIR=/usr/local/share/tar1090
 TAR1090_URL=http://127.0.0.1/tar1090/
@@ -305,6 +316,196 @@ ensure_readsb_user() {
   fi
 }
 
+# --- which stick (dongles.adsb) ----------------------------------------------------
+
+# printable <text>: a stick's serial made safe to print. Anyone can program an
+# EEPROM, so the text is untrusted: anything outside a serial's plain
+# characters prints as "?", and an empty serial as "(none)".
+printable() {
+  local LC_ALL=C
+  local s=${1:0:40}
+  s=${s//[^A-Za-z0-9._-]/?}
+  printf '%s\n' "${s:-(none)}"
+}
+
+# scan_sticks: every RTL2832U on USB, from sysfs, opening none. Sets
+# STICK_DEVS and STICK_SERIALS, index for index; a stick with no serial string
+# has no `serial` file, and gets "".
+STICK_DEVS=()
+STICK_SERIALS=()
+scan_sticks() {
+  local d s _
+  STICK_DEVS=()
+  STICK_SERIALS=()
+  while read -r d _; do
+    # cat, not $(<file): on bash 5.2 a $(<file) that cannot open its file
+    # ends the script under set -e, whatever || follows.
+    s=$(cat "$USB_DEVICES/$d/serial" 2>/dev/null) || s=
+    STICK_DEVS+=("$d")
+    STICK_SERIALS+=("$s")
+  done < <(sdr_on_usb)
+}
+
+# sticks_text: what scan_sticks found, as one printable line.
+sticks_text() {
+  local i out=''
+  for i in "${!STICK_DEVS[@]}"; do
+    out+="${out:+, }${STICK_DEVS[i]} serial $(printable "${STICK_SERIALS[i]}")"
+  done
+  printf '%s\n' "${out:-(none)}"
+}
+
+# count_serial <serial>: how many of the sticks scan_sticks found carry it.
+count_serial() {
+  local s n=0
+  for s in "${STICK_SERIALS[@]}"; do
+    if [[ $s == "$1" ]]; then n=$((n + 1)); fi
+  done
+  printf '%s\n' "$n"
+}
+
+# read_dongles adsb: print dongles.adsb. Exits 3 when it is null or absent, 4
+# when it is a list or a mapping.
+# read_dongles owner <serial>: print the dongles key, other than adsb, whose
+# value is this serial; nothing if none is. It reads whatever keys are there,
+# so a radio added to station.yml later is covered.
+# ⚠️ BaseLoader, not station_get's safe_load: it keeps a scalar as the text
+#    written, where safe_load makes an unquoted 00000001 1 and 00001000 512.
+#    So null is known by its spellings, and a quoted "null" is null too.
+read_dongles() {
+  local f
+  f=$(station_file) || die "no station.yml: copy a config/station.*.example.yml to config/station.yml"
+  python3 - "$f" "$@" <<'PY'
+import sys, yaml
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+with open(sys.argv[1], "rb") as fh:
+    node = yaml.load(fh, Loader=yaml.BaseLoader)
+dongles = node.get("dongles") if isinstance(node, dict) else None
+if not isinstance(dongles, dict):
+    dongles = {}
+dongles = {k: v for k, v in dongles.items() if v not in ("", "null", "Null", "NULL", "~")}
+if sys.argv[2] == "adsb":
+    if "adsb" not in dongles:
+        sys.exit(3)
+    if not isinstance(dongles["adsb"], str):
+        sys.exit(4)
+    print(dongles["adsb"])
+else:
+    for key, value in dongles.items():
+        if key != "adsb" and value == sys.argv[3]:
+            print(key)
+            break
+PY
+}
+
+# read_adsb_serial: set ADSB_SERIAL from station.yml's dongles.adsb, "" when it
+# is null, absent or unusable. An unusable value warns and is kept, printable,
+# in ADSB_INVALID: a lone stick needs no serial, so it does not stop that rig.
+# The value goes into an EnvironmentFile that systemd splits into words, so only
+# plain characters pass. ⛔ Nor may it be a value readsb reads as a device index
+# (find_device_index() in sdr_rtlsdr.c at the pin): "0", and any whole decimal
+# with no leading zero that is below the number of sticks. One or two digits are
+# refused for that; so are ten or more, which readsb's cast to int can wrap to a
+# small number.
+ADSB_SERIAL=
+ADSB_INVALID=
+read_adsb_serial() {
+  local LC_ALL=C
+  local rc=0 v
+  ADSB_SERIAL=
+  ADSB_INVALID=
+  v=$(read_dongles adsb) || rc=$?
+  case $rc in
+    0) ;;
+    3) return 0 ;;
+    4)
+      ADSB_INVALID='(a list or mapping)'
+      warn "station.yml's dongles.adsb is a list or a mapping, so it is not used: correct it to one serial, such as \"1090\""
+      return 0 ;;
+    *) die "could not read dongles.adsb from station.yml (exit $rc): see above" ;;
+  esac
+  [[ -n $v ]] || return 0
+  if [[ ! $v =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; then
+    ADSB_INVALID=$(printable "$v")
+    warn "station.yml's dongles.adsb is '$ADSB_INVALID' (unusual characters shown as ?), so it is not used: a serial here is 1 to 32 letters, digits, dots, dashes or underscores, starting with a letter or digit. Correct dongles.adsb, or give the stick such a serial with rtl_eeprom -s"
+  elif [[ $v =~ ^(0|[1-9][0-9]?|[1-9][0-9]{9,})$ ]]; then
+    ADSB_INVALID=$(printable "$v")
+    warn "station.yml's dongles.adsb is '$ADSB_INVALID', which readsb can take as a device index, not a serial, so it is not used. Correct dongles.adsb to the stick's whole serial, leading zeros included; if this is the whole serial, give the stick one of 3 to 9 digits with rtl_eeprom -s (1090, say) and set dongles.adsb to it"
+  else
+    ADSB_SERIAL=$v
+  fi
+}
+
+# installed_device: the --device value in the installed /etc/default/readsb, or
+# nothing.
+installed_device() {
+  local line w prev='' dev='' words=()
+  line=$(grep -E '^RECEIVER_OPTIONS=' "$DEFAULTS" 2>/dev/null | tail -n1) || return 0
+  line=${line#*=}
+  read -ra words <<<"${line//\"/}"
+  for w in "${words[@]}"; do
+    if [[ $prev == --device ]]; then dev=$w; fi
+    prev=$w
+  done
+  printf '%s\n' "$dev"
+}
+
+# choose_readsb_device: set READSB_DEVICE, readsb's --device, from station.yml's
+# dongles.adsb and the sticks on USB. With two sticks in, `--device 0` may open
+# the other radio's, whose antenna and filter are for another band.
+# ⚠️ readsb matches a serial exactly, then as a PREFIX, then as a SUFFIX: 1090
+#    also opens a stick whose serial is 21090. So a serial is rendered only
+#    when a stick carries exactly it (or no stick is in to ask), and
+#    check_opened_serial reads which one readsb opened.
+# A lone stick is still opened, by `--device 0`, when its serial is another or
+# dongles.adsb is null or unusable: a rig whose one stick was never given its
+# serial keeps working. Not when station.yml gives that serial to another radio.
+choose_readsb_device() {
+  local s n=0 key was want
+  read_adsb_serial
+  scan_sticks
+  want=${ADSB_SERIAL:-(none configured)}
+  if [[ -n $ADSB_INVALID ]]; then want="$ADSB_INVALID, not usable as a serial"; fi
+  log "RTL2832U sticks on USB, from sysfs: $(sticks_text); station.yml's dongles.adsb: $want"
+
+  if ((${#STICK_DEVS[@]} == 0)); then
+    # Nothing to ask, so nothing is changed that need not be: a rig on the
+    # lone-stick fallback stays on it. The verify fails with no stick, and
+    # with `--device 0` once two are in (check_selection).
+    was=$(installed_device)
+    if [[ $was == 0 || ( -n $was && $was == "$ADSB_SERIAL" ) ]]; then
+      READSB_DEVICE=$was
+    else
+      READSB_DEVICE=${ADSB_SERIAL:-0}
+    fi
+    warn "no RTL-SDR on USB, so its serial cannot be checked; readsb gets --device $READSB_DEVICE. Re-run this step (without --verify) once every stick is plugged in, so that it chooses the 1090 one"
+    return 0
+  fi
+
+  if [[ -n $ADSB_SERIAL ]]; then n=$(count_serial "$ADSB_SERIAL"); fi
+  if ((n == 1)); then
+    READSB_DEVICE=$ADSB_SERIAL
+    log "one stick has the serial $ADSB_SERIAL: readsb opens it by that serial"
+    return 0
+  fi
+  if ((n > 1)); then
+    die "$n sticks on USB have the serial $ADSB_SERIAL, so readsb cannot tell them apart: $(sticks_text). Give each its own serial, with one stick plugged in at a time: rtl_eeprom -d 0 -s <serial>, then replug it. Nothing was changed"
+  fi
+  if ((${#STICK_DEVS[@]} > 1)); then
+    die "no stick on USB has the 1090 radio's serial (dongles.adsb: $want), and more than one is plugged in: $(sticks_text). Plug in the right stick, correct dongles.adsb in station.yml, or set the serial with only that stick plugged in: rtl_eeprom -d 0 -s <serial>, then replug it. Nothing was changed"
+  fi
+
+  s=${STICK_SERIALS[0]}
+  if [[ -n $s ]]; then
+    key=$(read_dongles owner "$s") || die "could not read dongles from station.yml: see above"
+    if [[ -n $key ]]; then
+      die "the only stick on USB has the serial $(printable "$s"), which station.yml gives to another radio (dongles.$(printable "$key")), not to dongles.adsb ($want). Plug in the 1090 stick. Nothing was changed"
+    fi
+  fi
+  READSB_DEVICE=0
+  log "NOTE: the only stick on USB has the serial $(printable "$s"), not dongles.adsb's ($want). With one stick there is no other to open by mistake, so readsb gets --device 0. Before adding a second stick, make the two agree: set dongles.adsb, or rtl_eeprom -d 0 -s <serial>"
+}
+
 render_readsb() {
   cat >"$WORK/readsb.service" <<'EOF'
 # Rendered by setup/steps/10-decoder.sh. Do not edit; re-run the step.
@@ -365,8 +566,8 @@ EOF
   # ⚠️ Rendered, so a hand edit to /etc/default/readsb is reverted on the next
   #    run, and readsb restarts with the repo's values. Config lives in the
   #    repo (PLAN §9f): change it here.
-  # 📋 Not yet from station.yml: `--device 0` is what ran. Selecting the stick
-  #    by its EEPROM serial (dongles.adsb, RADIOS.md §5 rule 2) is a follow-up.
+  # --device comes from station.yml's dongles.adsb, the stick's EEPROM serial
+  #    (RADIOS.md §5 rule 2): choose_readsb_device, which runs first.
   #    The stationary rig's position comes from 15-stationary-position, which
   #    serves station.yml's position on 127.0.0.1:2947 in gpsd's protocol
   #    (#33 A7, "Static responder", ruled 2026-11-14 22:00), so this line is
@@ -445,18 +646,22 @@ EOF
   #    receiver.json carries lat and lon only when the accuracy is not 0
   #    (json_out.c), so 0 would take the position off the map. Also read in the
   #    source at the pin.
-  cat >"$WORK/readsb.default" <<'EOF'
+  # The heredoc is unquoted for READSB_DEVICE alone; nothing else in it expands.
+  [[ -n $READSB_DEVICE ]] || die "render_readsb ran before choose_readsb_device"
+  cat >"$WORK/readsb.default" <<EOF
 # Rendered by setup/steps/10-decoder.sh. Do not edit; a hand edit is reverted
 # on the next run. Change the step instead.
 # Read by readsb.service as EnvironmentFile=. The values are the ones the
-# portable rig ran on 2026-10-03, apart from NET_OPTIONS and JSON_OPTIONS:
+# portable rig ran on 2026-10-03, apart from --device, NET_OPTIONS and
+# JSON_OPTIONS: since 2026-12-23 --device is the stick's serial, from
+# station.yml's dongles.adsb, or 0 for a lone stick without it or no stick;
 # since 2026-10-10 readsb listens on loopback only, with no input ports; since
 # 2026-10-27 it takes the receiver position, exact, from gpsd on
 # 127.0.0.1:2947 (inert where no gpsd runs); and since 2026-11-05 there is no
 # --range-outline-hours, which draws nothing under the gpsd connector. Why, in
 # the step.
 
-RECEIVER_OPTIONS="--device 0 --device-type rtlsdr --gain auto --ppm 0"
+RECEIVER_OPTIONS="--device $READSB_DEVICE --device-type rtlsdr --gain auto --ppm 0"
 DECODER_OPTIONS="--max-range 450 --write-json-every 1"
 NET_OPTIONS="--net --net-bind-address 127.0.0.1 --net-ro-port 30002 --net-sbs-port 30003 --net-bo-port 30005 --net-connector 127.0.0.1,2947,gpsd_in"
 JSON_OPTIONS="--json-location-accuracy 2"
@@ -481,11 +686,33 @@ enabled_at_etc() {
   ! grep -qv -- "-> $UNIT_FILE\$" <<<"$links"
 }
 
+# readsb_start_journal <invocation-id>: the journal of that one start of readsb,
+# or journalctl's exit code. The lines carry the stick's EEPROM strings, which
+# are untrusted: no control character gets through.
+readsb_start_journal() {
+  local jrn
+  jrn=$(journalctl -u readsb "_SYSTEMD_INVOCATION_ID=$1" -o cat --no-pager 2>/dev/null) || return $?
+  LC_ALL=C tr -c '[:print:]\n' '?' <<<"$jrn"
+}
+
+# opened_line <journal text>: librtlsdr's last "using device" line in it, or
+# nothing.
+opened_line() {
+  grep -E 'rtlsdr: using device #[0-9]+: ' <<<"$1" | tail -n1 || true
+}
+
+# opened_serial <"using device" line>: the serial it names.
+opened_serial() {
+  local sn=${1##*, SN }
+  printf '%s\n' "${sn%)*}"
+}
+
 # readsb_restart_reason: print why the running readsb is stale, or nothing.
+# Its stdout is the reason, so nothing else may print there.
 # Read from observable state, so a run that died between installing and
 # restarting is caught by the next run (PLAN §9f: restart only on a change).
 readsb_restart_reason() {
-  local pid exe etimes start f gid
+  local pid exe etimes start f gid want inv jrn line sn
   pid=$(systemctl show -p MainPID --value readsb 2>/dev/null) || pid=0
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0   # not running: the caller starts it
   exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
@@ -512,6 +739,21 @@ readsb_restart_reason() {
     echo "the running readsb (PID $pid) lacks the plugdev group"
     return 0
   fi
+  # The stick it opened. readsb takes a serial that only begins or ends with
+  # the one asked for, when the right stick was not in at its start. No journal
+  # line to read is no reason.
+  want=$(installed_device)
+  if [[ -z $want || $want == 0 ]]; then return 0; fi
+  inv=$(systemctl show -p InvocationID --value readsb 2>/dev/null) || inv=
+  [[ -n $inv ]] || return 0
+  jrn=$(readsb_start_journal "$inv") || return 0
+  line=$(opened_line "$jrn")
+  [[ -n $line ]] || return 0
+  sn=$(opened_serial "$line")
+  if [[ $sn != "$want" ]]; then
+    echo "the running readsb (PID $pid) opened the stick with the serial $(printable "$sn"), not $(printable "$want"), which $DEFAULTS selects"
+  fi
+  return 0
 }
 
 install_readsb_service() {
@@ -702,6 +944,8 @@ close_tar1090_otherport() {
 
 install_step() {
   refuse_apt_readsb
+  # Before anything is installed, built or restarted: a wrong stick fails here.
+  choose_readsb_device
   apt_ensure "${BUILD_PKGS[@]}" "${WEB_PKGS[@]}" "${VERIFY_PKGS[@]}"
   ensure_readsb_user
   build_readsb
@@ -770,13 +1014,13 @@ gpsd_banner() {
 # lsusb is needed. Prints the matches.
 sdr_on_usb() {
   local d v p
-  for d in /sys/bus/usb/devices/*; do
+  for d in "$USB_DEVICES"/*; do
     [[ -f $d/idVendor && -f $d/idProduct ]] || continue
     # A device that vanishes between the -f test and the read is skipped, as in
-    # 00-drivers, and the failed redirect's message is kept off the output. (An
+    # 00-drivers, and cat's message is kept off the output. (An
     # empty v or p would fail the vendor test anyway; this makes the skip explicit.)
-    { v=$(<"$d/idVendor"); } 2>/dev/null || continue
-    { p=$(<"$d/idProduct"); } 2>/dev/null || continue
+    v=$(cat "$d/idVendor" 2>/dev/null) || continue
+    p=$(cat "$d/idProduct" 2>/dev/null) || continue
     if [[ $v == 0bda && ( $p == 2838 || $p == 2832 ) ]]; then
       printf '%s %s:%s\n' "$(basename "$d")" "$v" "$p"
     fi
@@ -811,7 +1055,7 @@ without_position() {
 
 # Why is readsb not writing? Say whether the stick is there, then fail.
 die_not_streaming() {
-  local why=$1 sdr
+  local why=$1 sdr want
   log "journalctl -u readsb -n 20 --no-pager (raw, minus any line that could carry the position; see without_position)"
   { journalctl -u readsb -n 20 --no-pager 2>&1 || true; } | without_position
   echo "----"
@@ -820,7 +1064,54 @@ die_not_streaming() {
   if [[ -z $sdr ]]; then
     die "$why. No RTL-SDR (0bda:2838 or 0bda:2832) is on USB: plug in the stick"
   fi
+  scan_sticks
+  log "their serials: $(sticks_text)"
+  want=$(installed_device)
+  if [[ -n $want && $want != 0 && $(count_serial "$want") == 0 ]]; then
+    die "$why. No stick on USB has the serial $(printable "$want"), which $DEFAULTS selects: plug in that stick, or run this step without --verify if station.yml's dongles.adsb or the stick's serial changed"
+  fi
   die "$why. The stick is on USB; check: systemctl status readsb, and the journal above"
+}
+
+# check_selection: the installed /etc/default/readsb selects one stick among
+# those on USB now. Sticks come and go between runs of the install, which
+# refuses or resolves the same cases. It needs no journal.
+check_selection() {
+  local want n
+  want=$(installed_device)
+  [[ -n $want ]] || die "$DEFAULTS names no --device, so it is not this step's; run this step without --verify"
+  scan_sticks
+  if [[ $want == 0 ]]; then
+    if ((${#STICK_DEVS[@]} > 1)); then
+      die "$DEFAULTS selects --device 0, the first stick, and more than one is on USB: $(sticks_text). The 1090 stick must be chosen by its serial: run this step without --verify"
+    fi
+    return 0
+  fi
+  n=$(count_serial "$want")
+  if ((n > 1)); then
+    die "$n sticks on USB have the serial $(printable "$want"), which $DEFAULTS selects, so readsb cannot tell them apart: $(sticks_text). Give each its own serial, with one stick plugged in at a time: rtl_eeprom -d 0 -s <serial>, then replug it, and run this step without --verify"
+  fi
+}
+
+# check_opened_serial <librtlsdr's "using device" line, or "">: the stick readsb
+# opened is the one the installed /etc/default/readsb selects. Unlike the tuner
+# table below, this fails: another stick is another radio's, on another band.
+# A line that is missing (a rotated journal) warns, as the tuner's does.
+check_opened_serial() {
+  local devline=$1 want sn
+  want=$(installed_device)
+  if [[ -z $devline ]]; then
+    warn "which stick readsb opened is not checked this invocation: no 'using device' line in the journal (rotated?); $DEFAULTS selects --device $(printable "$want")"
+    return 0
+  fi
+  sn=$(opened_serial "$devline")
+  if [[ $want == 0 ]]; then
+    log "readsb opened the stick with the serial $(printable "$sn") ($DEFAULTS selects --device 0, the first stick, not a serial)"
+    return 0
+  fi
+  [[ $sn == "$want" ]] \
+    || die "readsb opened the stick with the serial $(printable "$sn"), not $(printable "$want"), which $DEFAULTS selects (readsb also accepts a serial that only begins or ends with the one asked for). Plug in the stick with that serial, then run this step without --verify"
+  pass "readsb opened the stick $DEFAULTS selects, serial $want"
 }
 
 # check_tuner: what librtlsdr printed when readsb opened the stick, read from
@@ -831,7 +1122,8 @@ die_not_streaming() {
 #   Found Rafael Micro R820T tuner
 # and a genuine V4 is believed to add "RTL-SDR Blog V4 Detected" after the
 # tuner line, as rtl_test prints it. Then the tuner table, moved from
-# 00-drivers on 2026-10-05: it warns and never fails (see below).
+# 00-drivers on 2026-10-05: it warns and never fails (see below). The device
+# number is whichever index the serial was found at, not always #0.
 # check_tuner <invocation-id>: the ID captured before the streaming checks. If
 # readsb restarted since, it says so and reads the current start instead.
 check_tuner() {
@@ -841,15 +1133,17 @@ check_tuner() {
   if [[ $inv != "$inv0" ]]; then
     warn "readsb restarted during the verify (InvocationID ${inv0:-none}, now $inv); reading the current start's journal"
   fi
-  jrn=$(journalctl -u readsb "_SYSTEMD_INVOCATION_ID=$inv" -o cat --no-pager 2>/dev/null) || rc=$?
+  jrn=$(readsb_start_journal "$inv") || rc=$?
   if ((rc != 0)); then
-    warn "could not read readsb's journal (journalctl exit $rc): tuner identity not checked"
+    warn "could not read readsb's journal (journalctl exit $rc): the stick's serial and tuner identity not checked"
     return 0
   fi
   libl=$(grep -E 'rtlsdr: using device|Detached kernel driver|Found .+ tuner|RTL-SDR Blog V4 Detected' <<<"$jrn") || true
   log "journalctl -u readsb _SYSTEMD_INVOCATION_ID=$inv -o cat: the librtlsdr lines follow"
   printf '%s\n' "${libl:-(none)}"
   echo "----"
+  devline=$(opened_line "$jrn")
+  check_opened_serial "$devline"
   if [[ -z $libl ]]; then
     warn "tuner identity not checked this invocation: no librtlsdr open line in the journal (rotated?)"
     return 0
@@ -870,7 +1164,6 @@ check_tuner() {
     return 0
   fi
   grep -q 'RTL-SDR Blog V4 Detected' <<<"$tail_from_tuner" && v4=1
-  devline=$(grep -E 'rtlsdr: using device #0: ' <<<"$jrn" | tail -n1) || true
   maker=$(sed -nE 's/.*\(([^,]*), ([^,]*), SN [^)]*\)[[:space:]]*$/\1/p' <<<"$devline")
   product=$(sed -nE 's/.*\(([^,]*), ([^,]*), SN [^)]*\)[[:space:]]*$/\2/p' <<<"$devline")
   log "tuner: $tuner | EEPROM manufacturer: ${maker:-?} | product: ${product:-?}"
@@ -1013,7 +1306,9 @@ verify() {
     || die_not_streaming "the sample counter did not climb in 25 s: the stick is not streaming"
   pass "the SDR is streaming: samples_processed climbed"
 
-  # Which stick readsb opened, from its own open (check_tuner).
+  # Which stick: the selection against the sticks on USB, then readsb's own
+  # open, its serial against the one selected and the tuner (check_tuner).
+  check_selection
   check_tuner "$inv0"
 
   # Printed, not judged: an empty sky is not a broken install.

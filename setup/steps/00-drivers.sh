@@ -13,9 +13,10 @@
 # §9j): `apt install rtl-sdr` on Raspberry Pi OS trixie. The blacklist was
 # added on 2026-10-05 (below).
 #
-# ⚠️ Known limitation, not fixed: with two sticks plugged in, readsb
-#    (--device 0) opens device 0 only (believed; not seen with two sticks),
-#    and this step judges the first stick sysfs lists. One stick is verified.
+# ⚠️ Known limitation, not fixed: with two sticks plugged in, this step judges
+#    the first stick sysfs lists, which may not be the 1090 one. One stick is
+#    verified. Which stick readsb opens is 10-decoder's: it selects the 1090
+#    stick by its serial (station.yml's dongles.adsb) and checks the one opened.
 #
 # ℹ️ Until 2026-10-05: no modprobe blacklist. The package installs none, and the kernel's
 #    dvb_usb_rtl28xxu does claim the stick, but librtlsdr prints "Detached
