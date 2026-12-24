@@ -22,12 +22,23 @@
 #    non-zero. It runs no mkfs, and tune2fs only to read (-l). The one other
 #    thing that may format the drive is the bootstrap's foundation tier,
 #    setup/foundation/format-archive.sh, which update.sh --bootstrap runs on a
-#    portable's first build only, and only when exactly one drive qualifies.
+#    first build only, on either role. It formats only when exactly one USB
+#    drive qualifies.
 # ⛔ It creates no users or groups. 05-config does (PLAN §9m rejects this step
 #    doing it).
 #
+# The archive is on one of two transports, and verify refuses any other:
+#   - USB: a drive on a 480 Mb/s (USB 2) link (PLAN §9m). A USB-to-NVMe bridge
+#     is USB.
+#   - NVMe: a partition, any one, of an NVMe drive on PCIe (A5 of #33, PLAN
+#     §9h), made and labeled by hand at imaging. Nothing here makes, formats or
+#     resizes it. The check does not ask which PCIe NVMe drive it is.
+#
 # The mount is a native systemd mount unit, not a line in the fstab, which
 # carries the root filesystem's line and is on the PLAN §9h denylist.
+#
+# On NVMe only, a drop-in on the distro's fstrim.service adds the archive to the
+# weekly trim, which otherwise covers only the fstab's filesystems (render_trim).
 #
 # ⚠️ Two systemd behaviors this design rests on are UNVERIFIED. They were
 #    recalled during the PLAN §9m consultation and not checked:
@@ -78,6 +89,10 @@ DROPIN=$UNIT_DIR/$DEVICE_UNIT.d/timeout.conf
 # Copied, not symlinked: update.sh flips between two worktrees (PLAN §9f), and
 # a symlink into one would follow the flip.
 PREFLIGHT=/usr/local/bin/archive-preflight
+TRIM_DROPIN=$UNIT_DIR/fstrim.service.d/adsb-receiver.conf
+# What the drop-in runs, as one sh -c argument (see render_trim).
+TRIM_SH="if /usr/bin/mountpoint -q $MP; then exec /sbin/fstrim --verbose --quiet-unsupported $MP; fi"
+SYSFS=/sys
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -116,9 +131,26 @@ format_help() {
     this step mounts it if it is ext4, and stops here if it is not (format
     that device by hand, below, if it may be erased; otherwise unplug it or
     remove its label). The bootstrap's --no-format turns formatting off.
+EOF
+  # Before the commands, so it is read before one is copied.
+  if compgen -G "$SYSFS/class/block/nvme*n*" >/dev/null; then
+    cat >&2 <<EOF
+    ⛔ This rig has an NVMe drive. Never format a partition the running system
+    boots from or has as its root: that erases the system. See which they are:
+      lsblk -o NAME,SIZE,LABEL,MOUNTPOINTS
+    and never name a device it shows mounted at / or under /boot, or the whole
+    disk it is on. The partition number does not tell you: partition 1 is normally the
+    boot partition on a drive the rig boots from, and can be the archive on one
+    it does not. The steps below are written for a USB drive. If the archive
+    belongs on the NVMe, it is a partition of its own, made at imaging (PLAN
+    §9h, A5); no script here makes or formats it. Use that partition's name from
+    the listing (/dev/nvme0n1pN) in place of /dev/sdX1 in steps 2 and 3.
+EOF
+  fi
+  cat >&2 <<EOF
     Otherwise, by hand:
-    Format partition 1, not the whole device: the stick ships with an MBR
-    partition table, and formatting partition 1 keeps that table.
+    On a USB stick, format partition 1, not the whole device: the stick ships
+    with an MBR partition table, and formatting partition 1 keeps that table.
     1. Find the drive in the listing above by its SIZE and MODEL. Check it twice:
        mkfs erases whatever device you name, the wrong one included.
     2. sudo mkfs.ext4 -L $LABEL -m 0 /dev/sdX1
@@ -178,7 +210,7 @@ install_mount_point() {
   # ⚠️ 0555 stops only a writer that is not root (PLAN §9m). The other guard is
   #    archive-preflight, which the writer's unit runs before every start: the
   #    unit only Wants= the mount (step 40), so the preflight's refusal is what
-  #    keeps it off the SD card.
+  #    keeps it off the root filesystem, whichever device that is on.
   if [[ $(stat -c '%U:%G %a' "$MP") == "root:root 555" ]]; then
     log "$MP is root:root 0555"
   else
@@ -186,10 +218,17 @@ install_mount_point() {
     run chmod 0555 "$MP"
   fi
   if [[ -n $(find "$MP" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
-    warn "the bare mount point $MP is not empty, on the SD card. The mount will hide what is there; look before you trust it"
+    warn "the bare mount point $MP is not empty: those files are on the root filesystem, not on the archive drive. The mount will hide what is there; look before you trust it"
   fi
 }
 
+# ⚠️ The comments inside the unit text are part of the installed file: a change
+#    to one asks every rig already built for a reboot (install_units). So its
+#    note on discard still speaks of USB only, and is wrong about the timer:
+#    fstrim.service stops at the first non-empty list, the fstab, which does not
+#    name the archive, so on its own it never trims it. An NVMe archive mounts
+#    without discard too, and is trimmed through render_trim's drop-in; a USB one
+#    is not trimmed.
 render_units() {
   cat >"$WORK/mount" <<EOF
 # Rendered by setup/steps/30-archive-drive.sh from station.yml (archive.label).
@@ -270,6 +309,63 @@ install_units() {
   fi
 }
 
+# render_trim: the drop-in for the distro's fstrim.service. It has no empty
+# ExecStart=, which would clear the list: the distro's command stays, and runs
+# first. fstrim given a directory trims whatever filesystem holds it, so with the
+# archive not mounted it would trim the root; hence the mountpoint test, which
+# then ends in exit 0. The leading "-" keeps a failed trim of the archive from
+# failing the unit; fstrim's own error is still in the journal.
+render_trim() {
+  cat >"$WORK/trim.conf" <<EOF
+# Rendered by setup/steps/30-archive-drive.sh. Do not edit; re-run the step.
+# The archive is not in the fstab, so the weekly trim does not cover it by itself.
+[Service]
+ExecStart=-/bin/sh -c '$TRIM_SH'
+EOF
+}
+
+# trim_loaded: the fstrim.service systemd has loaded, not the file, carries the
+# archive's trim.
+trim_loaded() {
+  local show
+  show=$(systemctl show fstrim.service -p ExecStart 2>/dev/null) || true
+  grep -qF -- "argv[]=/bin/sh -c $TRIM_SH ; ignore_errors=yes" <<<"$show"
+}
+
+# archive_on_nvme: the archive is on an NVMe drive and not behind USB. Whether
+# that NVMe is an acceptable one is check_transport's question.
+archive_on_nvme() {
+  local kname
+  kname=$(basename "$(realpath -- "$DEV")")
+  [[ $kname == nvme* && -z $(usb_device_above "$(realpath -- "$SYSFS/class/block/$kname")") ]]
+}
+
+# install_trim: the drop-in on NVMe; on USB nothing, and one left from an earlier
+# NVMe archive is removed. The reload also runs when systemd's loaded copy is out
+# of step with the file, as after a run stopped between the two. No reboot is
+# needed: the service is a oneshot that reads its commands at each start.
+install_trim() {
+  if ! archive_on_nvme; then
+    if [[ -e $TRIM_DROPIN || -L $TRIM_DROPIN ]]; then
+      guard_path "$TRIM_DROPIN"
+      log "the archive is not on an NVMe drive; removing its weekly trim"
+      run rm -f "$TRIM_DROPIN"
+      rmdir --ignore-fail-on-non-empty "${TRIM_DROPIN%/*}"
+      run systemctl daemon-reload
+    elif trim_loaded; then
+      run systemctl daemon-reload
+    fi
+    return 0
+  fi
+  render_trim
+  install_if_changed "$WORK/trim.conf" "$TRIM_DROPIN" 0644 root:root
+  if ((CHANGED)) || ! trim_loaded; then
+    run systemctl daemon-reload
+  fi
+  systemctl is-enabled --quiet fstrim.timer || unit enable fstrim.timer
+  systemctl is-active --quiet fstrim.timer || unit start fstrim.timer
+}
+
 install_drive_dirs() {
   mountpoint -q "$MP" || die "$MP is not mounted; check: systemctl status '$MOUNT_UNIT'"
   local d path
@@ -311,9 +407,93 @@ install_step() {
   install_units
   install_drive_dirs
   install_preflight
+  install_trim
 }
 
 # --- verify --------------------------------------------------------------------
+
+# usb_device_above <sysfs directory>: print the first ancestor with both speed and
+# busnum, the USB device; print nothing when there is none.
+usb_device_above() {
+  local sys=$1
+  while [[ $sys == "$SYSFS"/* && ! ( -f $sys/speed && -f $sys/busnum ) ]]; do
+    sys=$(dirname "$sys")
+  done
+  [[ ! -f $sys/speed ]] || printf '%s\n' "$sys"
+}
+
+# check_transport <kernel name>: what the archive's block device hangs from, read
+# from sysfs. USB must be a 480 Mb/s link; an NVMe archive must be a partition of
+# a PCIe NVMe disk; anything else (SD card, SATA, loop, device-mapper) fails.
+check_transport() {
+  local kname=$1 dev sys speed
+  dev=$(realpath -- "$SYSFS/class/block/$kname")
+
+  # USB first, so a USB-to-NVMe bridge is judged as USB. USB 2, by the drive's
+  # own link speed.
+  sys=$(usb_device_above "$dev")
+  if [[ -z $sys ]]; then
+    check_nvme_partition "$kname" "$dev"
+    return 0
+  fi
+  speed=$(<"$sys/speed")
+  log "the drive's USB device: $sys, speed $speed (Mb/s)"
+  if command -v lsusb >/dev/null; then
+    log "lsusb -t (raw output follows)"
+    lsusb -t 2>&1 || true
+    echo "----"
+  else
+    warn "lsusb is not installed (usbutils); the sysfs speed above is the evidence"
+  fi
+  [[ $speed == 480 ]] || die "the drive's USB link is $speed Mb/s, not 480: move it to a black USB 2 port (PLAN §9m)"
+  pass "the drive is on a 480 Mb/s (USB 2) link"
+}
+
+# check_nvme_partition <kernel name> <its sysfs directory>: a device that is not
+# on USB passes only as a partition (sysfs gives one a `partition` file) whose
+# parent is an NVMe disk, whose own parent is a controller on PCIe. That the
+# partition is labeled, ext4 and mounted here is checked before this, in verify.
+check_nvme_partition() {
+  local kname=$1 dev=$2 disk ctrl transport
+  disk=$(dirname "$dev")
+  # A whole disk named nvme* fails on its missing partition file, below.
+  [[ $kname =~ ^nvme[0-9]+n[0-9]+(p[0-9]+)?$ ]] \
+    || die "$DEV is not on USB (no USB device above $SYSFS/class/block/$kname) and is not an NVMe partition; the archive must be on one or the other (PLAN §9m, §9h)"
+  [[ -f $dev/partition && $(basename "$disk") =~ ^nvme[0-9]+n[0-9]+$ ]] \
+    || die "$DEV is an NVMe device but not a partition of an NVMe disk; the archive there must be a partition of its own (PLAN §9h, A5)"
+  ctrl=$(dirname "$disk")
+  transport=$(cat "$ctrl/transport" 2>/dev/null) || true
+  log "the archive's NVMe disk: $disk, partition $(<"$dev/partition"), controller transport ${transport:-unreadable}"
+  [[ $transport == pcie ]] \
+    || die "the NVMe controller above $DEV reads transport '${transport:-unreadable}', not pcie ($ctrl/transport)"
+  pass "the archive is partition $(<"$dev/partition") of the NVMe disk /dev/$(basename "$disk"), on PCIe"
+}
+
+# check_trim: on NVMe, the weekly trim as systemd has it loaded: the distro's own
+# command first, then the archive's, and the timer that runs them. On USB it says
+# nothing unless an NVMe archive's trim is still there.
+check_trim() {
+  local show en ac
+  if ! archive_on_nvme; then
+    if [[ -e $TRIM_DROPIN || -L $TRIM_DROPIN ]] || trim_loaded; then
+      die "the archive is not on an NVMe drive, but its weekly trim is still in $TRIM_DROPIN or loaded; run this step without --verify"
+    fi
+    return 0
+  fi
+  show=$(systemctl show fstrim.service -p ExecStart 2>&1) || true
+  en=$(systemctl is-enabled fstrim.timer 2>&1) || true
+  ac=$(systemctl is-active fstrim.timer 2>&1) || true
+  log "systemctl show fstrim.service -p ExecStart; is-enabled / is-active fstrim.timer (raw output follows)"
+  printf '%s\n%s\n%s\n' "$show" "$en" "$ac"
+  echo "----"
+  trim_loaded \
+    || die "the fstrim.service systemd has loaded does not trim $MP; run this step without --verify"
+  [[ ${show%%$'\n'*} == *"fstrim --listed-in "* ]] \
+    || die "fstrim.service's first command is not the distro's own fstrim --listed-in; check: systemctl cat fstrim.service"
+  [[ $en == enabled ]] || die "fstrim.timer is not enabled; run this step without --verify"
+  [[ $ac == active ]] || die "fstrim.timer is not active; run this step without --verify"
+  pass "the weekly fstrim.timer is enabled and active, and its service also trims $MP"
+}
 
 # The install tier (PLAN §9c): the drive is mounted, wired and writable. Nothing
 # about a writer or an update, and nothing here stops or starts a service, so it
@@ -420,25 +600,8 @@ verify() {
   [[ $maxc == 1 ]] || die "Maximum mount count is $maxc, not 1. Run by hand: sudo tune2fs -c 1 $DEV (an fsck on every mount)"
   pass "tune2fs: volume name $LABEL, an fsck on every mount"
 
-  # USB 2, by the drive's own link speed: walk up sysfs from the block device to
-  # the USB device, the first ancestor with both speed and busnum.
-  local sys speed
-  sys=$(realpath -- "/sys/class/block/$kname")
-  while [[ $sys == /sys/* && ! ( -f $sys/speed && -f $sys/busnum ) ]]; do
-    sys=$(dirname "$sys")
-  done
-  [[ -f $sys/speed ]] || die "$DEV is not on USB (no USB device above /sys/class/block/$kname)"
-  speed=$(<"$sys/speed")
-  log "the drive's USB device: $sys, speed $speed (Mb/s)"
-  if command -v lsusb >/dev/null; then
-    log "lsusb -t (raw output follows)"
-    lsusb -t 2>&1 || true
-    echo "----"
-  else
-    warn "lsusb is not installed (usbutils); the sysfs speed above is the evidence"
-  fi
-  [[ $speed == 480 ]] || die "the drive's USB link is $speed Mb/s, not 480: move it to a black USB 2 port (PLAN §9m)"
-  pass "the drive is on a 480 Mb/s (USB 2) link"
+  check_transport "$kname"
+  check_trim
 
   local d out
   log "stat beast/ spool/ (raw output follows)"
