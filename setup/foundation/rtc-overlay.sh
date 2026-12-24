@@ -90,23 +90,40 @@ if ((${#missing[@]} == 0)); then
   exit 0
 fi
 
+# lib.sh's stage_beside: mktemp's name beside config.txt, in a directory that must pass
+# trusted_dir. It runs before the backup is written, so a /boot/firmware that fails the check
+# leaves nothing behind. Read on both rigs, 2026-12-22: /boot/firmware is root:root 0755. On a FAT
+# mount those come from the mount's options, not the disk, so a changed mount can fail here. This
+# script's own fixed name used before 2026-12-17 (config.txt.adsb-new, retired by 9cf0f6a) is
+# removed first, left by a killed run, but only once trusted_dir has passed /boot/firmware: no
+# file is removed from a directory another account could have put it in.
+trusted_dir "${CONFIG%/*}"
+rm -f -- "$CONFIG.adsb-new"
+stage_beside "$CONFIG"
+tmp=$STAGED
+# From here on, every failure removes $tmp before it dies, so no run leaves one on the boot
+# partition. The backup's name is new or refused: a retry within the same second would find the
+# last one's, which is never overwritten.
 backup=$CONFIG.adsb-$(date -u +%Y%m%dT%H%M%SZ)
-run cp -p "$CONFIG" "$backup"
-tmp=$CONFIG.adsb-new
-cp -p "$CONFIG" "$tmp"
+if [[ -e $backup || -L $backup ]]; then
+  rm -f -- "$tmp"
+  die "$backup already exists; $CONFIG was not changed. Run this again in a second"
+fi
+run cp -p -- "$CONFIG" "$backup" \
+  || { rm -f -- "$tmp"; die "could not back $CONFIG up to $backup; $CONFIG was not changed"; }
 # A file that does not end in a newline would join its last line to ours.
 lead=$'\n'
 [[ -z $(tail -c1 "$CONFIG") ]] || lead=$'\n\n'
-{
-  printf '%s' "$lead"
-  echo "# Added by adsb-receiver setup/foundation/rtc-overlay.sh: the DS3231 RTC (BUILD.md §6b)."
-  echo "[all]"
-  printf '%s\n' "${missing[@]}"
-} >>"$tmp"
-sync "$tmp"
+{ cp -p -- "$CONFIG" "$tmp" \
+    && printf '%s%s\n%s\n' "$lead" \
+         "# Added by adsb-receiver setup/foundation/rtc-overlay.sh: the DS3231 RTC (BUILD.md §6b)." \
+         "[all]" >>"$tmp" \
+    && printf '%s\n' "${missing[@]}" >>"$tmp" \
+    && sync "$tmp"; } \
+  || { rm -f -- "$tmp"; die "could not write $tmp; $CONFIG was not changed"; }
 # A rename, so a power cut leaves the old file or the new one. ⚠️ On FAT that is the usual
 # outcome, not a guarantee; the backup above is the remedy.
-run mv -f "$tmp" "$CONFIG"
+run mv -f "$tmp" "$CONFIG" || { rm -f -- "$tmp"; die "could not rename $tmp to $CONFIG; $CONFIG was not changed"; }
 sync "$CONFIG"
 
 log "$CONFIG, the RTC lines (raw, after); the backup is $backup"

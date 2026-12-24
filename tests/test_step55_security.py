@@ -7,7 +7,9 @@
 # body, from `readonly PKG=` up to its closing `if ((VERIFY_ONLY == 0))`, as written (each cut and
 # path swap is asserted, so a renamed line fails here rather than testing nothing), and runs it
 # under setup/lib.sh with set -euo pipefail, ADSB_ETC and the apt.conf.d part moved into a
-# temporary directory. Around it, stubs on PATH: apt-config dump and apt-cache policy print
+# temporary directory. The test user owns that directory, so lib.sh's trusted_dir would refuse
+# to stage a file there: it is replaced by a no-op (tests/test_install_if_changed.py runs it for
+# real). Around it, stubs on PATH: apt-config dump and apt-cache policy print
 # fixtures (the security phase's when APT_CONFIG is set, the system's when not; nothing for a
 # fixture that is absent, as apt-cache does for an unknown package), unattended-upgrade prints a
 # dry run's output and exits with a set code, dpkg-query reports the package installed or not, and
@@ -175,6 +177,7 @@ class Step55Verify(unittest.TestCase):
         self.script.write_text(
             "set -euo pipefail\n"
             f'source "{ROOT}/setup/lib.sh"\n'
+            "trusted_dir() { :; }\n"
             f"ADSB_ETC={self.etc}\n"
             + body
             + "install_step\nverify\n"

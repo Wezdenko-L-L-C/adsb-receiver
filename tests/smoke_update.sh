@@ -26,7 +26,7 @@
 set -uo pipefail
 # The number of check cases a full run makes. Bump it when cases are added or removed: a run that
 # makes fewer (a section skipped by an early return, a wait loop that timed out) fails.
-readonly EXPECTED_CHECKS=334
+readonly EXPECTED_CHECKS=340
 ((EUID != 0)) || { echo "refusing to run as root: the sandbox remaps real system paths by sed"; exit 1; }
 # The sandbox is not under systemd; update.sh adds a <N> journal prefix to its marker line when it is.
 unset INVOCATION_ID
@@ -239,6 +239,10 @@ sed -e "s#^STATUS=.*#STATUS=$SB/var/status.json#; s#^WRITER_JSON=.*#WRITER_JSON=
 cat >"$SB/adsb-update" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >>"$SB/updater.log"
+# HU18: --check's exit and its line, forced from check-force ("<exit> <line>")
+if [[ \${1:-} == --check && -s "$SB/check-force" ]]; then
+  read -r code msg <"$SB/check-force"; echo "\$msg"; exit "\$code"
+fi
 exec bash "$SB/update.sh" "\$@"
 EOF
 chmod +x "$SB/adsb-update"
@@ -1391,6 +1395,27 @@ check "HU17 exit 0 (the update applied): opened-applied at <4>, the writer NOT r
   rc_has 0 "^<4>ADSB-HOME-UPDATE opened-applied: .*; the window is closed, and its end starts the writer; writer NOT recording [0-9]* s after the close (the recording lock is free)$" "$SB/out.txt"
 check "HU17 the writer's wait ran its whole bound (3 s here), not one look" \
   grep -q "writer NOT recording [3-9] s after the close" "$SB/out.txt"
+
+echo "-- HU18. --check exits 11 (a backoff), 14 (a refused rewind) and 12 (the fetch failed): their own words, exit 0, nothing opened"
+# bin/adsb-health counts the first two as held nights, alerts on rewind-refused, and lets fetch-failed
+# change nothing (ruled 2026-11-30 22:10): the words are its input.
+echo "11 skipped: smoke backoff" >"$SB/check-force"; : >"$SB/systemctl.log"
+INVOCATION_ID=smoke op_run
+check "HU18 backoff (0) at <5>, carrying --check's line" \
+  rc_has 0 "^<5>ADSB-HOME-UPDATE backoff: skipped: smoke backoff$" "$SB/out.txt"
+check "HU18 backoff: no window was started" lacks "^start adsb-maintenance-window.service$" "$SB/systemctl.log"
+echo "14 rewind: smoke rewind" >"$SB/check-force"; : >"$SB/systemctl.log"
+INVOCATION_ID=smoke op_run
+rm -f "$SB/check-force"
+check "HU18 rewind-refused (0) at <4>, carrying --check's line" \
+  rc_has 0 "^<4>ADSB-HOME-UPDATE rewind-refused: rewind: smoke rewind$" "$SB/out.txt"
+check "HU18 rewind-refused: no window was started" lacks "^start adsb-maintenance-window.service$" "$SB/systemctl.log"
+echo "12 not pending: the fetch failed (smoke)" >"$SB/check-force"; : >"$SB/systemctl.log"
+INVOCATION_ID=smoke op_run
+rm -f "$SB/check-force"
+check "HU18 fetch-failed (0) at <4>, not not-pending, carrying --check's line" \
+  rc_has 0 "^<4>ADSB-HOME-UPDATE fetch-failed: not pending: the fetch failed (smoke)$" "$SB/out.txt"
+check "HU18 fetch-failed: no window was started" lacks "^start adsb-maintenance-window.service$" "$SB/systemctl.log"
 
 echo "== SEC. root writes only into the opener's own directory, never through a planted link"
 # A victim file stands for /etc/passwd. On a rig the directory is root:root 0755; here it is the

@@ -12,8 +12,9 @@
 # links to them. The NVMe tree's shape was read from an x86 machine's PCIe NVMe, not from a Pi 5; the
 # others are written from the kernel's usual layout. lsusb and lsblk are stubs. For the trim, UNIT_DIR
 # is a temporary directory and systemctl a stub whose loaded fstrim.service changes only on
-# daemon-reload; its output's shape was read from systemd 259. install and stat are stubbed because
-# the test is not root. Nothing here runs a real fstrim. Needs bash.
+# daemon-reload; its output's shape was read from systemd 259. stat and chown are stubbed because
+# the test is not root, and so is lib.sh's trusted_dir, which would refuse a temporary directory that
+# is the test user's (test_install_if_changed.py runs it for real). Nothing here runs a real fstrim. Needs bash.
 
 import hashlib
 import os
@@ -88,7 +89,7 @@ class Step30(unittest.TestCase):
         for name, text in (
             ("systemctl", SYSTEMCTL.replace("@T@", str(self.t)).replace("@DISTRO@", DISTRO)),
             ("stat", "#!/usr/bin/env bash\necho 'root:root 644'\n"),
-            ("install", '#!/usr/bin/env bash\nmkdir -p "$(dirname "${@: -1}")"\ncp "${@: -2:1}" "${@: -1}"\n'),
+            ("chown", "#!/usr/bin/env bash\n"),
         ):
             (stubs / name).write_text(text)
             (stubs / name).chmod(0o755)
@@ -138,6 +139,7 @@ class Step30(unittest.TestCase):
         script.write_text(
             "set -euo pipefail\n"
             f'source "{ROOT}/setup/lib.sh"\n'
+            "trusted_dir() { :; }\n"
             f"SYSFS={self.sys} DEV={dev} LABEL=adsb-archive WORK={self.t}\n"
             "MP=/var/lib/adsb-receiver/archive BY_LABEL=/dev/disk/by-label/adsb-archive\n"
             "FSCK_UNIT='systemd-fsck@dev-disk-by\\x2dlabel-adsb\\x2darchive.service'\n"

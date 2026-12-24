@@ -82,7 +82,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 # install_if_changed <src> <dst> <mode> <owner:group>: render, diff, install (PLAN §9f), by a
-# temporary file in the destination's directory and a rename (50-updater's), so a daemon-reload
+# temporary file in the destination's directory and a rename (lib.sh's stage_beside), so a daemon-reload
 # never reads a half-written file. Sets CHANGED to 0 or 1.
 CHANGED=0
 install_if_changed() {
@@ -94,10 +94,10 @@ install_if_changed() {
     log "$dst is unchanged"
     return 0
   fi
-  # The temporary name ends in "~", which no unit reader takes (step 60's note).
-  tmp=$(dirname "$dst")/.$(basename "$dst").adsb-new~
-  rm -f -- "$tmp"
-  run install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$src" "$tmp" \
+  # The temporary name ends in "~", which no unit reader takes (lib.sh's stage_beside).
+  stage_beside "$dst"
+  tmp=$STAGED
+  { run cp -- "$src" "$tmp" && run chown -- "$owner" "$tmp" && run chmod -- "$mode" "$tmp"; } \
     || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
   run mv -f "$tmp" "$dst" || { rm -f -- "$tmp"; die "could not rename $tmp to $dst; $dst was not changed"; }
   CHANGED=1

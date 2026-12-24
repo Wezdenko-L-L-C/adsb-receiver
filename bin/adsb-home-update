@@ -93,11 +93,18 @@
 #
 # Its record: exactly one line per run, "ADSB-HOME-UPDATE <decision>: ...", on stdout, so the
 # journal has it under adsb-home-update.service (journalctl -u adsb-home-update -g ADSB-HOME-UPDATE).
-# Decisions: window-active, update-running, lock-held, not-pending, gate-held, run-would-fail,
-# clock-not-ready, opened-applied, opened-not-ready, opened-unchanged, opened-incomplete, opened-rolled-back, opened-failed, error,
+# Decisions: window-active, update-running, lock-held, not-pending, fetch-failed, backoff, rewind-refused, gate-held,
+# run-would-fail, clock-not-ready, opened-applied, opened-not-ready, opened-unchanged, opened-incomplete, opened-rolled-back, opened-failed, error,
 # interrupted. Under systemd it carries a journal priority prefix, <5> notice or <4> warning, as
 # update.sh's ADSB-UPDATE-SKIPPED does. When adsb-at-home says anything but "at home", this does
-# not run, and adsb-at-home's own tagged line is the record. Exit 0 for the guards, not-pending,
+# not run, and adsb-at-home's own tagged line is the record. --check's exits 11 (the candidate's
+# 24 h backoff) and 14 (a rewind the timer refuses) are their own words, backoff and rewind-refused,
+# and so is 12 (the fetch failed), fetch-failed; not-pending is 10 (nothing new) alone. rewind-refused
+# is at warning priority, as update.sh's own rewind line is, and so is fetch-failed, which knows nothing
+# of what is waiting. bin/adsb-health (B1) counts backoff and rewind-refused as held nights, ends the run
+# of them at not-pending, and lets fetch-failed change no held count and no flag (ruled 2026-11-30 22:10);
+# fetch-failed has its own count instead, an alert at 3 nights in a row (ruled 2026-11-30 22:25).
+# Exit 0 for the guards, not-pending, fetch-failed, backoff, rewind-refused,
 # opened-applied and opened-unchanged; 1 otherwise, so a run that ended without the update done
 # shows as failed, as adsb-update.service itself does. A writer not recording again after the
 # close puts the line at warning priority, whatever the decision, and leaves the exit code as the
@@ -150,7 +157,7 @@ say() {
   ((SAID)) && return 0
   SAID=1
   local prio=5 pre=''
-  case $1 in error|interrupted|gate-held|run-would-fail|clock-not-ready|opened-failed|opened-rolled-back|opened-not-ready) prio=4 ;; esac
+  case $1 in error|interrupted|fetch-failed|gate-held|run-would-fail|clock-not-ready|rewind-refused|opened-failed|opened-rolled-back|opened-not-ready) prio=4 ;; esac
   ((WARN)) && prio=4
   [[ -n ${INVOCATION_ID:-} ]] && pre="<$prio>"
   printf '%sADSB-HOME-UPDATE %s: %s\n' "$pre" "$1" "$2"
@@ -321,7 +328,10 @@ main() {
   line=$(grep -v '^[[:space:]]*$' "$TMPD/out" | tail -n1) || line=''
   case $rc in
     0) ;;
-    10|11|12|14) say not-pending "$line"; exit 0 ;;
+    10) say not-pending "$line"; exit 0 ;;
+    12) say fetch-failed "$line"; exit 0 ;;
+    11) say backoff "$line"; exit 0 ;;
+    14) say rewind-refused "$line"; exit 0 ;;
     13) say run-would-fail "$line"; exit 1 ;;
     15) say gate-held "$line"; exit 1 ;;
     124) say error "adsb-update --check did not finish in ${CHECK_BOUND} s, so whether an update is pending is unknown; nothing opened"; exit 1 ;;

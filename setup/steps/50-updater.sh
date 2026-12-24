@@ -75,21 +75,22 @@ install_if_changed() {
     log "$dst is unchanged"
     return 0
   fi
-  # The temporary name ends in "~": run-parts --lsbsysinit (pam_motd's, over
-  # /etc/update-motd.d) and sudo's includedir skip such a name, and no unit,
-  # tmpfiles.d or drop-in reader takes it (it lacks their suffix). One left by a
-  # killed run is removed first, under the name before 2026-10-15 too (no "~",
-  # which run-parts would run); a failure here removes its own.
-  tmp=$(dirname "$dst")/.$(basename "$dst").adsb-new~
-  rm -f -- "$tmp" "${tmp%"~"}"
-  run install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$src" "$tmp" \
+  # lib.sh's stage_beside names the temporary file and removes one left by a
+  # killed run, under the names used before it too (its header lists them). The
+  # name ends in "~": run-parts --lsbsysinit (pam_motd's, over /etc/update-motd.d)
+  # and sudo's includedir skip such a name, and no unit, tmpfiles.d or drop-in
+  # reader takes it (it lacks their suffix). A failure here removes its own.
+  stage_beside "$dst"
+  tmp=$STAGED
+  { run cp -- "$src" "$tmp" && run chown -- "$owner" "$tmp" && run chmod -- "$mode" "$tmp"; } \
     || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
   run mv -f "$tmp" "$dst" || { rm -f -- "$tmp"; die "could not rename $tmp to $dst; $dst was not changed"; }
   CHANGED=1
   log "$dst changed; installed by rename"
 }
 
-# install_updater: never in place. A temporary file in the same directory, then a rename.
+# install_updater: never in place. A temporary file beside it (lib.sh's stage_beside: mktemp's
+# name, in a directory that passes trusted_dir), then a rename.
 install_updater() {
   [[ -f $SRC ]] || die "$SRC is missing from this checkout"
   guard_path "$DST"
@@ -97,9 +98,13 @@ install_updater() {
     log "$DST is unchanged"
     return 0
   fi
-  local tmp=${DST%/*}/.adsb-update.new~
-  rm -f -- "$tmp" "${tmp%"~"}"
-  run install -D -m 0755 -o root -g root "$SRC" "$tmp" \
+  local tmp
+  # This install's own fixed names used before 2026-12-17 (retired by 9cf0f6a), left by a
+  # killed run; stage_beside removes the install_if_changed copies' older ones.
+  rm -f -- "${DST%/*}/.adsb-update.new~" "${DST%/*}/.adsb-update.new"
+  stage_beside "$DST"
+  tmp=$STAGED
+  { run cp -- "$SRC" "$tmp" && run chown -- root:root "$tmp" && run chmod -- 0755 "$tmp"; } \
     || { rm -f -- "$tmp"; die "could not write $tmp; $DST was not changed"; }
   run mv -f "$tmp" "$DST" || { rm -f -- "$tmp"; die "could not rename $tmp to $DST; $DST was not changed"; }
   log "$DST changed; installed by rename. It takes effect at the next run"

@@ -185,14 +185,14 @@ trap 'rm -rf "$WORK"' EXIT
 # (PLAN §9f). Installs only when the content, mode or owner differs, and logs
 # which. Sets CHANGED to 0 or 1. For every file this step installs (gpsd's
 # defaults, chrony's gps.conf, clock.conf, the preflight and the burst units): by a temporary
-# file in the destination's directory and a rename (step 60's), so a reader
+# file in the destination's directory (lib.sh's stage_beside) and a rename, so a reader
 # running meanwhile (the writer's ExecStartPre=, a pull's preflight over ssh,
 # chrony or gpsd starting) sees the old file or the new one whole, never a
 # half-written one; on a first install the file is absent until the rename. The rename is atomic for readers only: nothing
 # here fsyncs, so what a power cut right after the install leaves on disk is
 # the filesystem's to decide. The temporary name ends in "~", which run-parts, sudo's
 # includedir and chrony's conf.d (*.conf) all skip; one left by a killed run is
-# removed first.
+# removed first (stage_beside again).
 CHANGED=0
 install_if_changed() {
   local src=$1 dst=$2 mode=$3 owner=$4 tmp
@@ -203,9 +203,9 @@ install_if_changed() {
     log "$dst is unchanged"
     return 0
   fi
-  tmp=$(dirname "$dst")/.$(basename "$dst").adsb-new~
-  rm -f -- "$tmp"
-  run install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$src" "$tmp" \
+  stage_beside "$dst"
+  tmp=$STAGED
+  { run cp -- "$src" "$tmp" && run chown -- "$owner" "$tmp" && run chmod -- "$mode" "$tmp"; } \
     || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
   run mv -f "$tmp" "$dst" || { rm -f -- "$tmp"; die "could not rename $tmp to $dst; $dst was not changed"; }
   CHANGED=1

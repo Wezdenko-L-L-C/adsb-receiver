@@ -83,9 +83,10 @@
 #   uploads nothing and deletes nothing.
 #
 # The credential: under systemd it arrives by LoadCredential= as
-#   $CREDENTIALS_DIRECTORY/sa.json (systemd.exec(5)), so the unit's dynamic
-#   user reads a copy only it can read, and the root-only original is never
-#   opened by it. --credential FILE overrides, for a run by hand as root.
+#   $CREDENTIALS_DIRECTORY/sa.json (systemd.exec(5)), so the unit's account,
+#   adsb-uploader, reads a copy only it can read, and the root-only original
+#   is never opened by it. --credential FILE overrides, for a run by hand as
+#   root.
 #   ⛔ Its contents are never printed; only its client_email is, by step 45.
 #
 # Standard library only, like bin/adsb-writer (PLAN §9i, 2026-10-04 ruling).

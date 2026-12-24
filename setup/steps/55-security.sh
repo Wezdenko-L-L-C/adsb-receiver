@@ -156,14 +156,19 @@ Pin-Priority: 1
 EOF
 }
 
-# put <rendered file> <destination> <mode>: write-then-rename, only when it differs.
+# put <rendered file> <destination> <mode>: write-then-rename, only when it differs. The temporary
+# file is lib.sh's stage_beside: mktemp's name, in <destination>'s directory (created 0755 if
+# missing), which must pass trusted_dir.
 put() {
-  local src=$1 dst=$2 mode=$3
+  local src=$1 dst=$2 mode=$3 tmp
   guard_path "$dst"
   if cmp -s "$src" "$dst"; then log "$dst: unchanged"; return 0; fi
-  install -d -m 0755 "$(dirname "$dst")"
-  install -m "$mode" "$src" "$dst.new~"
-  mv -f "$dst.new~" "$dst"
+  rm -f -- "$dst.new~"   # put's own fixed name before 2026-12-17 (9cf0f6a), left by a killed run
+  stage_beside "$dst"
+  tmp=$STAGED
+  { cp -- "$src" "$tmp" && chmod -- "$mode" "$tmp"; } \
+    || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
+  mv -f -- "$tmp" "$dst" || { rm -f -- "$tmp"; die "could not rename $tmp to $dst; $dst was not changed"; }
   log "$dst: written"
 }
 

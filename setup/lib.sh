@@ -265,10 +265,271 @@ guard_unit() {
   return 0
 }
 
+# trusted_dir <dir>: die, naming the directory, its owner and its mode, unless <dir> and every
+# directory above it up to / are owned by root and writable by neither group nor other. Only then
+# can no account but root create, replace or rename a file staged there before root installs it
+# (ruled 2026-11-30 22:10). Walked twice: along the path as given, each component through any
+# symlink (so the directory holding a symlink is checked too), and along the resolved path, which
+# is where the file lands. A sticky world-writable directory (/tmp) fails it too.
+trusted_dir() {
+  local p st
+  [[ $1 == /* ]] || die "trusted_dir needs an absolute path, not $1"
+  for p in "$1" "$(realpath -e -- "$1")"; do
+    [[ $p == /* ]] || die "refusing to stage a file in $1: it does not resolve to a directory"
+    while :; do
+      st=$(stat -L -c '%u %U:%G %a' -- "$p") || die "could not read the owner and mode of $p"
+      if [[ ${st%% *} != 0 ]] || ((8#${st##* } & 8#022)); then
+        st=${st#* }
+        die "refusing to stage a file under $p (${st% *}, mode ${st##* }): every directory up to / must be root's and writable by neither group nor other, or another account could swap the file before it is installed"
+      fi
+      [[ $p == / ]] && break
+      p=$(dirname -- "$p")
+    done
+  done
+}
+
+# stage_beside <dst>: create the temporary file a step installs <dst> through, and set STAGED to
+# its path. It is made in <dst>'s own directory, so the rename onto <dst> stays on one filesystem
+# and is atomic; that directory is created (0755) if missing, then must pass trusted_dir. The name
+# is mktemp's, unpredictable and created exclusively (O_EXCL, mode 0600): .<name>.adsb-new.<10
+# random>~. It holds a '.' and ends in '~', which sudo's #includedir, run-parts --lsbsysinit and
+# chrony's conf.d skip, and no unit, tmpfiles.d or drop-in reader takes (it lacks their suffix).
+# Ones left by a killed run are removed first, under the install_if_changed copies' fixed names
+# too: .<name>.adsb-new~, used until 2026-11-30 (retired by 9ba6129), and .<name>.adsb-new, before
+# 2026-10-15. Steps 06, 50 and 55 and rtc-overlay.sh had fixed names of their own until 2026-12-17
+# (retired by 9cf0f6a); each removes its own, except step 06's, which is .<name>.adsb-new.
+STAGED=''
+stage_beside() {
+  local dir=${1%/*} base=${1##*/}
+  [[ $1 == /* && -n $base ]] || die "stage_beside needs an absolute file path, not $1"
+  dir=${dir:-/}
+  if [[ ! -d $dir ]]; then
+    run install -d -m 0755 -- "$dir" || die "could not create $dir; $1 was not changed"
+  fi
+  trusted_dir "$dir"
+  rm -f -- "$dir/.$base.adsb-new~" "$dir/.$base.adsb-new" "$dir/.$base.adsb-new."??????????"~"
+  # shellcheck disable=SC2034  # read by the steps that source this file
+  STAGED=$(mktemp --suffix='~' -- "$dir/.$base.adsb-new.XXXXXXXXXX") \
+    || die "could not create a temporary file in $dir; $1 was not changed"
+}
+
 # unit <verb> <unit>: systemctl, behind the denylist.
 unit() {
   guard_unit "$2"
   run systemctl "$1" "$2"
+}
+
+# --- a unit's own directory, after the move off DynamicUser= -------------------------------------
+# Steps 45 and 75 moved their units from DynamicUser=yes to a locked account. A DynamicUser= unit
+# keeps its StateDirectory= or CacheDirectory= <dir> at private_of <dir> and leaves <dir> a symlink
+# to it. On 2026-11-30 the Pi's systemd 257 left such a directory nobody:nogroup 700 after the move
+# and did not hand it to the new account (step 75's header), so these helpers do the move and the
+# hand-over themselves rather than leave either to systemd.
+
+# private_of <dir>: where a DynamicUser= unit kept <dir>: /var/lib/private/<name> for
+# /var/lib/<name>, and so on.
+private_of() {
+  echo "${1%/*}/private/${1##*/}"
+}
+
+# dynamic_link <dir>: <dir> is a symlink. Returns when it is a DynamicUser= run's: it resolves to
+# exactly private_of <dir> (its parent resolved), a real directory. Any other symlink, a dangling
+# one included, dies naming the path and what to do by hand.
+dynamic_link() {
+  local d=$1 to real parent
+  to=$(readlink -- "$d") || to='?'
+  parent=$(readlink -e -- "${d%/*}") || die "could not resolve ${d%/*}"
+  real=$(readlink -e -- "$d") \
+    || die "$d is a symlink to '$to', which does not exist, so there is nothing to move into place. Remove it by hand (rm $d), then run this step again: the unit makes a fresh directory"
+  [[ $real == "$parent/private/${d##*/}" && -d $real && ! -L $real ]] \
+    || die "$d is a symlink to '$to', not to the directory $(private_of "$d") a DynamicUser= run leaves. Look at what it points to, then by hand either move what is worth keeping into place (rm $d; mv -T <that directory> $d) or remove the link (rm $d), and run this step again"
+}
+
+# migration_cut_short <dir>: <dir> is absent and private_of <dir> is a real directory, which is how
+# a repair_account_dir killed between its rm of the symlink and its move leaves them (a power cut):
+# the only copy of the unit's data is then in private_of <dir>.
+migration_cut_short() {
+  local priv
+  priv=$(private_of "$1")
+  [[ ! -e $1 && ! -L $1 && -d $priv && ! -L $priv ]]
+}
+
+# refuse_unmigrated <dir> <user>: for a step's verify, which moves nothing: dies when <dir> is still
+# a DynamicUser= run's symlink (any other symlink dies in dynamic_link) or its migration was cut
+# short. Called before anything that starts a unit with <dir> as its StateDirectory= or
+# CacheDirectory=: systemd would make an empty <dir>, and the migration could then not be resumed.
+refuse_unmigrated() {
+  local d=$1 user=$2
+  if [[ -L $d ]]; then
+    dynamic_link "$d"
+    die "$d is still the symlink to $(private_of "$d") a DynamicUser= run left; run this step without --verify, which moves it into place and hands it to $user"
+  fi
+  ! migration_cut_short "$d" \
+    || die "$d is absent and its data is in $(private_of "$d"): a move into place was cut short. Do not remove $(private_of "$d"); run this step without --verify, which finishes the move and hands it to $user"
+}
+
+# warn_private_left <dir>: for a step's verify, with <dir> in place: warns when private_of <dir>
+# exists too. That is a leftover, or the older data of a migration cut short before a run made
+# <dir> afresh; which one only its contents say, so nothing here merges or removes it.
+warn_private_left() {
+  local d=$1 priv
+  priv=$(private_of "$d")
+  [[ -e $priv || -L $priv ]] || return 0
+  warn "$priv exists beside $d, and the unit uses only $d. It is either a leftover of an earlier DynamicUser= run or the unit's earlier data, from a move into $d that was cut short. Look at what it holds and compare it with $d (sudo ls -laR $priv $d) before you remove or keep anything; this step touches neither"
+}
+
+# RESTART_TIMER: the timer stop_for_repair stopped that was active before, else ''. The step clears
+# it once its install has started the timer again (or left it stopped on purpose); a step that dies
+# before that leaves it set, for restart_stopped_timer.
+RESTART_TIMER=''
+
+# restart_stopped_timer: for the EXIT trap of a step that calls repair_account_dir. Starts
+# RESTART_TIMER, if set, so a step that dies between the stop and its install's own start does not
+# leave the timer stopped until the next run that succeeds. Always returns 0, so the step's exit
+# status stands.
+#
+# It starts the timer whichever unit is installed. A step that died after the repair and before its
+# new unit was installed leaves the old one, which on a rig that ran DynamicUser=yes meets a
+# directory already handed to the account, 0700. ⚠️ What systemd 257 does with that pair is
+# unchecked: the old unit may run, or fail to start on every tick. The timer is started all the
+# same: a failing run is no worse than none, since both units write only their own files and the
+# uploader deletes nothing it has not checked in the store, while its failures are in the journal
+# and a stopped timer says nothing. Any state it leaves the directory in is one the next run's
+# repair_account_dir judges again. Undoing the repair instead would be more changes, by a step that
+# is already failing.
+restart_stopped_timer() {
+  local t=$RESTART_TIMER
+  [[ -n $t ]] || return 0
+  RESTART_TIMER=''
+  if (unit start "$t"); then
+    warn "this step stopped $t for a repair and did not finish: $t is started again"
+  else
+    warn "this step stopped $t for a repair and did not finish, and $t could not be started again: systemctl start $t"
+  fi
+  return 0
+}
+
+# stop_for_repair <timer> <service>: before a repair touches the service's directory, stop the
+# timer, so it starts no run meanwhile, then the service, and wait until the service is inactive
+# (or failed). An active timer is noted in RESTART_TIMER first; the step's install starts it again
+# after, or its EXIT trap does (restart_stopped_timer). A unit not loaded (a first install) is
+# skipped; with no service named (the tests), nothing is stopped.
+stop_for_repair() {
+  local timer=$1 service=$2 u s i
+  [[ -n $service ]] || return 0
+  s=$(systemctl show -p ActiveState --value -- "$timer" 2>/dev/null) || s=''
+  [[ $s != active ]] || RESTART_TIMER=$timer
+  for u in "$timer" "$service"; do
+    [[ $(systemctl show -p LoadState --value -- "$u" 2>/dev/null) == loaded ]] || continue
+    unit stop "$u" || die "could not stop $u, so its directory was not touched; look at systemctl status $u, then run this step again"
+  done
+  for ((i = 0; i < 120; i++)); do
+    s=$(systemctl show -p ActiveState --value -- "$service" 2>/dev/null) || s=''
+    [[ $s == inactive || $s == failed ]] && return 0
+    sleep 1
+  done
+  die "$service is still '${s:-unknown}' 120 s after systemctl stop, so its directory was not touched; look at journalctl -u $service, then run this step again"
+}
+
+# repair_account_dir <dir> <user> <group> <timer> <service>: put a unit's StateDirectory= or
+# CacheDirectory= <dir> right for a unit that runs as <user>, before the unit next starts. When
+# there is work, the service and its timer are stopped first (stop_for_repair), and the path is
+# looked at again, since a run may have changed it before the stop. Then:
+#   - a DynamicUser= run's symlink (dynamic_link; any other symlink dies): the link is removed, the
+#     private directory moved into its place, and handed to the account, contents included, 0700.
+#     If the move fails, the link is put back, so the unit does not start afresh in an empty
+#     directory with the old one out of its sight, and the next run migrates it;
+#   - <dir> absent and the private directory there (migration_cut_short): the same migration, from
+#     the move on; if the move fails, the link is made again, for the same reason;
+#   - a real directory not <user>:<group> 0700, or holding anything not the account's: removed when
+#     empty, for the unit to create afresh, else handed to the account, contents included, 0700.
+#     An empty one with a private directory beside it is handed over, not removed: with <dir>
+#     absent, the next run would take that pair for a migration cut short. The private directory
+#     is left as it is (warn_private_left).
+# The searches run before the stop, so a file the unit removes meanwhile is no failure
+# (-ignore_readdir_race; a directory removed meanwhile still is). Any other error of the ownership search dies.
+# chown -R -h -P, after the stop: never through a symlink. Absent with no private directory, the account's already, or not a directory: left
+# for the unit to create, or for the step's verify to judge.
+repair_account_dir() {
+  local d=$1 user=$2 group=$3 timer=$4 service=$5 st='' stray='' work priv link was
+  priv=$(private_of "$d")
+  if [[ -L $d ]]; then
+    dynamic_link "$d"
+    work=migrate
+  elif [[ -d $d ]]; then
+    st=$(stat -c '%U:%G %a' -- "$d") || die "could not read the owner and mode of $d"
+    stray=$(find "$d" -ignore_readdir_race -mindepth 1 ! -user "$user" -print -quit 2>&1) \
+      || die "could not search $d for files not owned by $user: ${stray:-find failed}"
+    if [[ $st == "$user:$group 700" && -z $stray ]]; then
+      return 0
+    fi
+    if [[ -z $(find "$d" -ignore_readdir_race -mindepth 1 -print -quit) && ! -e $priv ]]; then work=remove; else work=handover; fi
+  elif migration_cut_short "$d"; then
+    work=resume
+  else
+    return 0
+  fi
+  stop_for_repair "$timer" "$service"
+  if [[ $work == migrate ]]; then
+    [[ -L $d ]] || die "$d was a symlink and is not one now that $service is stopped; run this step again"
+    dynamic_link "$d"
+  elif [[ $work == resume ]]; then
+    migration_cut_short "$d" || die "$d was absent, with its data in $priv, and that changed before $service stopped; run this step again"
+  else
+    [[ ! -L $d ]] || die "$d became a symlink before $service stopped; run this step again"
+  fi
+  case $work in
+    migrate|resume)
+      if [[ $work == migrate ]]; then
+        link=$(readlink -- "$d") || die "could not read the symlink $d"
+        priv=$(readlink -e -- "$d") || die "could not resolve $d"
+        was="a DynamicUser= run's symlink to $priv"
+        run rm -- "$d" || die "could not remove the symlink $d"
+      else
+        was="absent, its move from $priv cut short"
+        link=private/${d##*/}
+      fi
+      if ! run mv -T -- "$priv" "$d"; then
+        run ln -s -T -- "$link" "$d" \
+          || die "could not move $priv to $d, and the symlink $d is gone: with $timer and $service stopped, move it by hand (mv -T $priv $d; remove first any new $d a run has made since), then run this step again"
+        die "could not move $priv to $d; the symlink $d is put back, and nothing in $priv was changed. Run this step again"
+      fi
+      run chown -R -h -P -- "$user:$group" "$d" || die "could not hand $d to $user"
+      run chmod 0700 -- "$d" || die "could not set $d to 0700"
+      log "$d was $was: moved into place, handed to $user, contents included, 0700"
+      ;;
+    remove)
+      run rmdir -- "$d" || die "could not remove the empty $d ($st)"
+      log "$d was $st and empty: removed, for the unit to create it as $user's"
+      ;;
+    handover)
+      run chown -R -h -P -- "$user:$group" "$d" || die "could not hand $d ($st) to $user"
+      run chmod 0700 -- "$d" || die "could not set $d to 0700"
+      [[ -z $stray ]] || st+=", with $stray not the account's"
+      log "$d was $st: handed to $user, contents included, 0700"
+      ;;
+  esac
+}
+
+# bounded_dry_run <seconds> <file> <systemd-run argument>...: run a verify's dry run in a transient
+# unit, its output in <file>, and return its exit status. The unit is stopped after <seconds>
+# (RuntimeMaxSec=), and systemd-run itself 30 s later, should it still be waiting: a program stuck
+# on a dead drive may not die when told to. The output goes to a file, not a pipe, because such a
+# program would hold the pipe open and the step would wait on it past both bounds. Sets
+# DRY_RUN_STOPPED to 1 when the run failed at or past <seconds>, so a bound may have ended it: the
+# exit status alone does not say (systemd-run gave 1 for RuntimeMaxSec= on systemd 259, and
+# timeout's own is 124, which a program inside may also return).
+DRY_RUN_STOPPED=0
+bounded_dry_run() {
+  local max=$1 file=$2 t0=$SECONDS rc=0
+  shift 2
+  DRY_RUN_STOPPED=0
+  timeout -k 10 "$((max + 30))" \
+    systemd-run --pipe --wait --quiet --collect -p "RuntimeMaxSec=$max" "$@" \
+    >"$file" 2>&1 </dev/null || rc=$?
+  # shellcheck disable=SC2034  # read by the steps
+  if ((rc != 0 && SECONDS - t0 >= max)); then DRY_RUN_STOPPED=1; fi
+  return "$rc"
 }
 
 # verify_units <what> [option]... <unit file>...: a verify's `systemd-analyze

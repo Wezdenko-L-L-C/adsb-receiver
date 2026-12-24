@@ -96,8 +96,8 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 # install_if_changed <src> <dst> <mode> <owner:group>: render, diff, install by
-# a temporary file and a rename (20-portable-clock's, which says why). Sets
-# CHANGED to 0 or 1.
+# a temporary file (lib.sh's stage_beside) and a rename (20-portable-clock's
+# install_if_changed comment says why). Sets CHANGED to 0 or 1.
 CHANGED=0
 install_if_changed() {
   local src=$1 dst=$2 mode=$3 owner=$4 tmp
@@ -108,9 +108,9 @@ install_if_changed() {
     log "$dst is unchanged"
     return 0
   fi
-  tmp=$(dirname "$dst")/.$(basename "$dst").adsb-new~
-  rm -f -- "$tmp"
-  run install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$src" "$tmp" \
+  stage_beside "$dst"
+  tmp=$STAGED
+  { run cp -- "$src" "$tmp" && run chown -- "$owner" "$tmp" && run chmod -- "$mode" "$tmp"; } \
     || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
   run mv -f "$tmp" "$dst" || { rm -f -- "$tmp"; die "could not rename $tmp to $dst; $dst was not changed"; }
   CHANGED=1

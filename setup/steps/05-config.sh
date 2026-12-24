@@ -98,26 +98,31 @@ PY
 
 # install_if_changed <src> <dst> <mode> <owner:group>: render, diff, install
 # (PLAN §9f), by a temporary file in the destination's directory and a rename
-# (50-updater's), so a reader never sees a half-written station.yml. Installs
-# only when the content, mode or owner differs, and logs which.
+# (lib.sh's stage_beside), so a reader never sees a half-written station.yml. Installs
+# only when the content, mode or owner differs, and logs which. Sets CHANGED to
+# 0 or 1, as every other step's copy does; nothing in this step reads it yet.
+CHANGED=0
+# shellcheck disable=SC2034  # CHANGED: the copies' shared contract (tests/test_install_if_changed.py)
 install_if_changed() {
   local src=$1 dst=$2 mode=$3 owner=$4 tmp
   guard_path "$dst"
+  CHANGED=0
   if [[ -f $dst ]] && cmp -s "$src" "$dst" \
      && [[ $(stat -c '%U:%G %a' "$dst") == "$owner ${mode#0}" ]]; then
     log "$dst is unchanged"
     return 0
   fi
-  # The temporary name ends in "~": run-parts --lsbsysinit (pam_motd's, over
-  # /etc/update-motd.d) and sudo's includedir skip such a name, and no unit,
-  # tmpfiles.d or drop-in reader takes it (it lacks their suffix). One left by a
-  # killed run is removed first, under the name before 2026-10-15 too (no "~",
-  # which run-parts would run); a failure here removes its own.
-  tmp=$(dirname "$dst")/.$(basename "$dst").adsb-new~
-  rm -f -- "$tmp" "${tmp%"~"}"
-  run install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$src" "$tmp" \
+  # lib.sh's stage_beside names the temporary file and removes one left by a
+  # killed run, under the names used before it too (its header lists them). The
+  # name ends in "~": run-parts --lsbsysinit (pam_motd's, over /etc/update-motd.d)
+  # and sudo's includedir skip such a name, and no unit, tmpfiles.d or drop-in
+  # reader takes it (it lacks their suffix). A failure here removes its own.
+  stage_beside "$dst"
+  tmp=$STAGED
+  { run cp -- "$src" "$tmp" && run chown -- "$owner" "$tmp" && run chmod -- "$mode" "$tmp"; } \
     || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
   run mv -f "$tmp" "$dst" || { rm -f -- "$tmp"; die "could not rename $tmp to $dst; $dst was not changed"; }
+  CHANGED=1
   log "$dst changed; installed by rename"
 }
 

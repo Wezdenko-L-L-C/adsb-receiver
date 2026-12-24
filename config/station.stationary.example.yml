@@ -139,3 +139,12 @@ update:
   #    is kept here so the installed station.yml says so too. A whole number of
   #    days; a stable tip is applied once this rig has seen it that long.
   soak_days: 0
+
+health:
+  # Added 2026-11-25 (B1; ruled 11:44): the health sender (bin/adsb-health,
+  #    setup/steps/75-stationary-health.sh) alerts when the clock reads COARSE
+  #    for 2 h. true: COARSE is normal on this rig, never alerts, and the daily
+  #    post says "clock COARSE (expected on this rig)" every day. Absent: false.
+  # ⛔ The Discord and healthchecks.io URLs are NOT keys here. They live in
+  #    /etc/adsb-receiver/health.secrets, root:root 0600, pasted by hand.
+  coarse_is_normal: false

@@ -103,12 +103,14 @@ ARCHIVE_PREFLIGHT=/usr/local/bin/archive-preflight
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# install_if_changed <src> <dst> <mode> <owner:group>: render, diff, install
-# (PLAN §9f). Installs only when the content, mode or owner differs, and logs
-# which. Sets CHANGED to 0 or 1.
+# install_if_changed <src> <dst> <mode> <owner:group>: render, diff, install (PLAN §9f), by a
+# temporary file in the destination's directory and a rename (lib.sh's stage_beside: mktemp's
+# name, in a directory that passes trusted_dir), so a reader or a daemon-reload never sees a
+# half-written file. Installs only when the content, mode or owner differs, and logs which. Sets
+# CHANGED to 0 or 1.
 CHANGED=0
 install_if_changed() {
-  local src=$1 dst=$2 mode=$3 owner=$4
+  local src=$1 dst=$2 mode=$3 owner=$4 tmp
   guard_path "$dst"
   CHANGED=0
   if [[ -f $dst ]] && cmp -s "$src" "$dst" \
@@ -116,9 +118,14 @@ install_if_changed() {
     log "$dst is unchanged"
     return 0
   fi
-  run install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$src" "$dst"
+  # The temporary name ends in "~", which no unit reader takes (lib.sh's stage_beside).
+  stage_beside "$dst"
+  tmp=$STAGED
+  { run cp -- "$src" "$tmp" && run chown -- "$owner" "$tmp" && run chmod -- "$mode" "$tmp"; } \
+    || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
+  run mv -f "$tmp" "$dst" || { rm -f -- "$tmp"; die "could not rename $tmp to $dst; $dst was not changed"; }
   CHANGED=1
-  log "$dst changed; installed"
+  log "$dst changed; installed by rename"
 }
 
 # need_preflights: the unit runs both before every start; without them it

@@ -243,9 +243,14 @@ install_dropin() {
     log "$DROPIN is unchanged"
     return 0
   fi
-  tmp=$DROPIN_DIR/.${DROPIN##*/}.adsb-new
-  run install -m 0644 -o root -g root "$WORK/dropin" "$tmp"
-  run mv -f "$tmp" "$DROPIN"
+  # lib.sh's stage_beside: mktemp's name, in a directory that passes trusted_dir. It also removes
+  # this step's own fixed name used before 2026-12-17 (.<name>.adsb-new, retired by 9cf0f6a),
+  # left by a killed run.
+  stage_beside "$DROPIN"
+  tmp=$STAGED
+  { run cp -- "$WORK/dropin" "$tmp" && run chown -- root:root "$tmp" && run chmod -- 0644 "$tmp"; } \
+    || { rm -f -- "$tmp"; die "could not write $tmp; $DROPIN was not changed"; }
+  run mv -f "$tmp" "$DROPIN" || { rm -f -- "$tmp"; die "could not rename $tmp to $DROPIN; $DROPIN was not changed"; }
   CHANGED=1
   log "$DROPIN changed; installed by rename"
 }

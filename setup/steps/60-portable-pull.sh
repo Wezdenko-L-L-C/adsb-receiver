@@ -87,7 +87,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 # install_if_changed <src> <dst> <mode> <owner:group> [check...]: render, diff, install (PLAN
-# §9f), by a temporary file in the destination's directory and a rename (50-updater's), so sudo or
+# §9f), by a temporary file in the destination's directory and a rename (lib.sh's stage_beside), so sudo or
 # a daemon-reload never reads a half-written file. A check, when given, runs on the temporary file
 # (its path appended) before the rename; if it fails, the temporary file is removed and the step
 # dies with the destination untouched. The temporary name holds a '.', so sudo skips it in
@@ -104,14 +104,14 @@ install_if_changed() {
     log "$dst is unchanged"
     return 0
   fi
-  # The temporary name ends in "~": run-parts --lsbsysinit (pam_motd's, over
-  # /etc/update-motd.d) and sudo's includedir skip such a name, and no unit,
-  # tmpfiles.d or drop-in reader takes it (it lacks their suffix). One left by a
-  # killed run is removed first, under the name before 2026-10-15 too (no "~",
-  # which run-parts would run); a failure here removes its own.
-  tmp=$(dirname "$dst")/.$(basename "$dst").adsb-new~
-  rm -f -- "$tmp" "${tmp%"~"}"
-  run install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$src" "$tmp" \
+  # lib.sh's stage_beside names the temporary file and removes one left by a
+  # killed run, under the names used before it too (its header lists them). The
+  # name ends in "~": run-parts --lsbsysinit (pam_motd's, over /etc/update-motd.d)
+  # and sudo's includedir skip such a name, and no unit, tmpfiles.d or drop-in
+  # reader takes it (it lacks their suffix). A failure here removes its own.
+  stage_beside "$dst"
+  tmp=$STAGED
+  { run cp -- "$src" "$tmp" && run chown -- "$owner" "$tmp" && run chmod -- "$mode" "$tmp"; } \
     || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
   if (($#)); then
     log "$* on $tmp, before the rename (raw output follows)"

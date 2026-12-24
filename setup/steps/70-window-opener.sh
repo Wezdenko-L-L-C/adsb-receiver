@@ -150,7 +150,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 # install_if_changed <src> <dst> <mode> <owner:group>: render, diff, install (PLAN §9f), by a
-# temporary file in the destination's directory and a rename (50-updater's). Sets CHANGED.
+# temporary file in the destination's directory and a rename (lib.sh's stage_beside). Sets CHANGED.
 CHANGED=0
 install_if_changed() {
   local src=$1 dst=$2 mode=$3 owner=$4 tmp
@@ -161,14 +161,14 @@ install_if_changed() {
     log "$dst is unchanged"
     return 0
   fi
-  # The temporary name ends in "~": run-parts --lsbsysinit (pam_motd's, over
-  # /etc/update-motd.d) and sudo's includedir skip such a name, and no unit,
-  # tmpfiles.d or drop-in reader takes it (it lacks their suffix). One left by a
-  # killed run is removed first, under the name before 2026-10-15 too (no "~",
-  # which run-parts would run); a failure here removes its own.
-  tmp=$(dirname "$dst")/.$(basename "$dst").adsb-new~
-  rm -f -- "$tmp" "${tmp%"~"}"
-  run install -D -m "$mode" -o "${owner%%:*}" -g "${owner##*:}" "$src" "$tmp" \
+  # lib.sh's stage_beside names the temporary file and removes one left by a
+  # killed run, under the names used before it too (its header lists them). The
+  # name ends in "~": run-parts --lsbsysinit (pam_motd's, over /etc/update-motd.d)
+  # and sudo's includedir skip such a name, and no unit, tmpfiles.d or drop-in
+  # reader takes it (it lacks their suffix). A failure here removes its own.
+  stage_beside "$dst"
+  tmp=$STAGED
+  { run cp -- "$src" "$tmp" && run chown -- "$owner" "$tmp" && run chmod -- "$mode" "$tmp"; } \
     || { rm -f -- "$tmp"; die "could not write $tmp; $dst was not changed"; }
   run mv -f "$tmp" "$dst" || { rm -f -- "$tmp"; die "could not rename $tmp to $dst; $dst was not changed"; }
   CHANGED=1
@@ -461,6 +461,15 @@ verify() {
     die "$UPDATER does not know --check (exit $rc, above), which the opener runs; run setup/steps/50-updater.sh from this checkout"
   fi
   pass "$UPDATER knows the --check mode the opener runs"
+  # The parser cannot show the rest of what the opener reads, on either rig: not every --check
+  # exit the opener maps came with --check (f411815, 2026-10-09, with 10 to 13). 14, a rewound
+  # stable refused, came on 2026-10-15 (b69137a), and 15, the stationary's gate held, on
+  # 2026-11-22 (46b71cc; the header's rollback). An updater from between knows --check and passes
+  # the parser check above. So the installed updater must be this checkout's setup/update.sh,
+  # which step 50 installs on both rigs.
+  cmp -s "$ADSB_REPO/setup/update.sh" "$UPDATER" \
+    || die "$UPDATER differs from this checkout's setup/update.sh, so the --check exits the opener reads (14, a rewound stable; on the stationary, 15 and PLAN §9h's gate) are not shown; run setup/steps/50-updater.sh from this checkout"
+  pass "$UPDATER is this checkout's setup/update.sh"
 
   render_service
   render_timer
@@ -508,8 +517,7 @@ verify() {
   if [[ $ROLE == stationary ]]; then
     # The gate is in --check only if the installed updater is this checkout's: one from before
     # #33 A4 knows --check (the parser check above) but runs no gate in it (the header's rollback).
-    cmp -s "$ADSB_REPO/setup/update.sh" "$UPDATER" \
-      || die "$UPDATER differs from this checkout's setup/update.sh, so whether its --check runs PLAN §9h's gate is not shown; run setup/steps/50-updater.sh from this checkout"
+    # The cmp above, on both rigs, showed it is.
     pass "the stationary's opener has no predicate: its timer's run is gated by --check alone, and $UPDATER is this checkout's setup/update.sh, the --check that runs PLAN §9h's gate"
     return 0
   fi

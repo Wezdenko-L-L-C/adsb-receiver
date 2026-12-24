@@ -1,0 +1,1074 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+#
+# adsb-health: the 🏠 stationary's health sender (B1). Every 5 minutes (adsb-health.timer, step
+# 75) it reads what the rig already records, decides which alert conditions hold, posts at most one
+# Discord message for what changed, and pings healthchecks.io: /fail while any alert is open or
+# Discord has refused posts for an hour, the plain ping otherwise. fable-architect's design of
+# 2026-11-25, as amended by the owner's rulings of 11:44 and 11:45 that day (docs/RULINGS.md).
+#
+#   adsb-health                  one run (the timer's); refused as root, exit 2 (the state, below)
+#   adsb-health --dry-run        read every input, judge no condition; no network, state.json untouched.
+#                                Exit 3 when an input it must read cannot be read (permission, parse,
+#                                journalctl failing, no entry of this boot visible in the journal,
+#                                or systemctl show failing or printing no known state for any unit
+#                                it asks about); when its uid has no passwd entry (UNLISTED); when
+#                                it runs with new privileges allowed or any effective capability
+#                                (NOT CONFINED), so run by hand as root it exits 3; or, under the
+#                                unit (STATE_DIRECTORY set), when a probe file cannot be made and
+#                                removed in the state directory (UNWRITABLE). state.json itself is
+#                                never opened. A file
+#                                not written yet (absent) is printed, not failed. Step 75's verify
+#                                runs it under the unit's own identity and sandbox.
+#   sudo adsb-health --test      post one test line and one ping; print only the HTTP status codes
+#
+# What it reads, and nothing else:
+#   - the URLs: $CREDENTIALS_DIRECTORY/health.secrets (the unit's LoadCredential=), or, run by hand
+#     as root, /etc/adsb-receiver/health.secrets itself. Two KEY=value lines. A missing, blank or
+#     malformed value is "unconfigured": the run goes on, and says so by key once a day.
+#   - writer.json (the writer's status, refreshed every 10 s while a file is open: FSYNC_S in
+#     bin/adsb-writer), status.json (setup/update.sh's), statvfs on the archive and on /,
+#     systemctl's ActiveState of the writer, the window units and the update oneshot, boot_id.
+#   - the journal, by the trusted _SYSTEMD_UNIT field only: adsb-home-update.service's
+#     "ADSB-HOME-UPDATE <decision>:" lines and adsb-update.service's "ADSB-UPDATE-SKIPPED rewind:".
+#     Only the decision word is taken, and only if it is one this program knows.
+#   - for a reboot notice, the end of the previous boot's journal (that boot's id is in the state):
+#     a clean shutdown left PID 1's "Reached target" line for a shutdown target, or journald's own
+#     "Journal stopped" (_TRANSPORT=driver) as the boot's last entry. ⚠️ Belief, from systemd's
+#     sources and common journals, not seen on the Pi: that one of those two ends every clean boot.
+#
+# ⛔ It never opens station.yml (the position file): step 75 renders the two values it needs into
+#    the unit's command line.
+# ⛔ A URL is never in argv, the environment, the state, status.json or any log line. Exceptions are
+#    logged by class name and HTTP status only. Redirects are refused and proxy variables ignored.
+#    Discord gets allowed_mentions empty and content under 2000 characters. What it sends is only
+#    enumerated words, numbers, 12-character SHAs, the hostname and times.
+#
+# The state (/var/lib/adsb-health/state.json, the unit's StateDirectory=): per alert, whether it
+# is open, whether Discord was told (announced, changed only on an HTTP 2xx, so an outage needs no
+# queue), and its run counters. A missing, unreadable or other-schema state is a first run: every
+# condition is recorded as already announced and one "sender started" line is posted, no storm.
+# The state is saved before each post as well as after it: a run that cannot save it posts nothing
+# (each run would otherwise post the same lines again) and pings /fail. A plain run as root is
+# refused (exit 2): its root-owned state.json would be unreadable to the unit's own user.
+
+import argparse
+import datetime
+import json
+import os
+import pwd
+import re
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SCHEMA = 1
+ADDED_KEYS = ("fetch_failed", "fetch_failed_night")  # added within schema 1: load_state defaults them
+STATE_PATH = "/var/lib/adsb-health/state.json"
+SECRETS_PATH = "/etc/adsb-receiver/health.secrets"
+CRED_NAME = "health.secrets"
+WRITER_JSON = "/var/lib/adsb-receiver/writer/writer.json"
+STATUS_JSON = "/var/lib/adsb-receiver/status.json"
+ARCHIVE = "/var/lib/adsb-receiver/archive"
+
+WRITER_UNIT = "adsb-writer.service"
+WINDOW_UNITS = ("adsb-maintenance-window.service", "adsb-pull-window.service")
+UPDATE_UNIT = "adsb-update.service"
+OPENER_UNIT = "adsb-home-update.service"
+# Every unit gather() asks systemctl for the ActiveState of: --dry-run judges each of them.
+STATE_UNITS = (WRITER_UNIT,) + WINDOW_UNITS + (UPDATE_UNIT,)
+ACTIVE_STATES = frozenset(("active", "inactive", "activating", "deactivating", "failed",
+                           "reloading", "maintenance", "refreshing"))
+
+STALE_S = 120             # writer.json is rewritten every 10 s while recording; 12 missed is stale
+ENTER_RUNS = 2            # an alert opens after 2 runs in a row see it
+CLEAR_RUNS = 2            # and closes after 2 runs in a row do not
+CLOCK_ALERT_S = 2 * 3600  # HOLDOVER or COARSE for 2 h
+DISK_CLEAR = 1.1          # the disk alert clears at its threshold + 10 %
+FLAP_ENTRIES = 3          # 3 entries in 24 h: flapping, quiet until the daily post
+FLAP_WINDOW_S = 86400
+DAILY_HOUR = 7            # 07:00 rig-local (ruled 2026-11-25 11:45)
+DISCORD_FAIL_S = 3600     # an hour of refused posts turns the ping to /fail
+NET_TIMEOUT_S = 10
+CMD_TIMEOUT_S = 30
+JOURNAL_FALLBACK_S = 26 * 3600
+# The sum of the per-call timeouts in a timer run: systemctl show for each of STATE_UNITS, up to
+# three journalctl calls (the cursor read, its 26 h fallback, the previous boot's end) and the two
+# posts. Step 75's TimeoutStartSec= must exceed it (tests/test_adsb_health.py checks), or systemd
+# could kill a run between a post Discord took and the save that records it. ⚠️ Not a hard bound:
+# urlopen's timeout limits each socket operation, not a whole post, and the DNS lookup is outside
+# it. A run past TimeoutStartSec= costs at most one repeated post, since deliver() commits only
+# after the post and saves after that.
+RUN_BOUND_S = len(STATE_UNITS) * CMD_TIMEOUT_S + 3 * CMD_TIMEOUT_S + 2 * NET_TIMEOUT_S
+CLOCK_GAP_S = 900         # fresh clock readings further apart than this do not make one stretch
+MAX_CONTENT = 1900
+MAX_FILE = 256 * 1024
+GIB = 1 << 30
+
+# The opener's decision words (bin/adsb-home-update's header). A held night: an update waiting
+# that was not applied, for any reason (ruled 2026-11-25 11:45). not-pending and opened-applied
+# end the run of held nights; the others leave the count as it is. fetch-failed (--check's exit 12)
+# knows nothing of what is waiting, so it is SILENT: no held count, no reset, no flag (ruled 2026-11-30 22:10). A night counts once however many
+# held lines it has (a boot firing, a start by hand): night() keys it, noon to noon local time.
+# SILENT words carry no --check verdict, so they leave the clock-not-ready and rewind flags alone;
+# every other word is a fresh verdict and sets both.
+# fetch-failed has a count of its own, kept the same way: once a night, an alert at 3 nights in a
+# row, and ended by any night that fetched (ruled 2026-11-30 22:25). A night that fetched is never
+# a fetch-failed night, whatever order its lines come in: a FETCHED word zeroes the count and marks
+# its night in fetch_failed_night (the last night judged), so a fetch-failed of that night, before
+# or after it, leaves the count at 0. FETCHED is the words decided
+# only after --check's fetch succeeded (setup/update.sh's check_pending: exits 10, 11, 14 and 15
+# come after it, and so does exit 0, which the opener's clock and opened-* words follow). The one
+# exit 0 without a fetch is the pinned incomplete first build, on a rig with no `applied`, where
+# --check never reaches the fetch and so can log no fetch-failed either. run-would-fail (exit 13,
+# fail()) can come before the fetch or after it, so it ends nothing; nor do error and the words
+# decided before --check runs.
+HELD = frozenset({"gate-held", "run-would-fail", "clock-not-ready", "opened-not-ready",
+                  "opened-rolled-back", "opened-failed", "backoff", "rewind-refused"})
+RESET = frozenset({"opened-applied", "not-pending"})
+SILENT = frozenset({"window-active", "update-running", "lock-held", "opened-unchanged", "error",
+                    "interrupted", "fetch-failed"})
+KNOWN = HELD | RESET | SILENT | frozenset({"opened-incomplete"})
+HELD_ALERT = 3
+FETCHED = frozenset({"not-pending", "backoff", "rewind-refused", "gate-held", "clock-not-ready",
+                     "opened-applied", "opened-unchanged", "opened-rolled-back", "opened-incomplete",
+                     "opened-not-ready", "opened-failed"})
+FETCH_ALERT = 3
+
+LABELS = {
+    "writer_down": "writer not recording",
+    "archive_unmounted": "archive not mounted",
+    "disk_low": "archive disk low",
+    "clock_holdover": "clock HOLDOVER over 2 h",
+    "clock_coarse": "clock COARSE over 2 h",
+    "update_failed": "update rolled back or failed",
+    "clock_not_ready": "nightly update declined: clock not ready",
+    "rewind_refused": "update refused as a rewind (needs adsb-update --rev by hand)",
+    "held_nights": "update held 3 nights in a row",
+    "fetch_failed": "update fetch failed 3 nights in a row",
+}
+
+DISCORD_RE = re.compile(r"https://(?:discord\.com|discordapp\.com)/api/webhooks/[0-9]{5,30}/[A-Za-z0-9_-]{20,128}")
+PING_RE = re.compile(r"https://hc-ping\.com/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+URL_KEYS = (("DISCORD_WEBHOOK_URL", DISCORD_RE), ("HEALTHCHECKS_PING_URL", PING_RE))
+
+JOURNAL_STOP = "d93fb3c9c24d451a97cea615ce59c00b"   # SD_MESSAGE_JOURNAL_STOP
+UNIT_STARTED = "39f53479d3a045ac8e11786248231fbf"   # SD_MESSAGE_UNIT_STARTED ("Reached target ...")
+SHUTDOWN_TARGETS = frozenset({"shutdown.target", "final.target", "reboot.target", "poweroff.target",
+                              "halt.target", "kexec.target"})
+UA = "adsb-receiver-health/1"
+
+
+# --- output -------------------------------------------------------------------------------
+
+def log(msg, prio=5):
+    """One journal line; under systemd it carries a <N> priority prefix."""
+    pre = f"<{prio}>" if os.environ.get("INVOCATION_ID") else ""
+    print(f"{pre}ADSB-HEALTH {msg}", flush=True)
+
+
+def err_name(e):
+    """An exception as its class name, or an HTTP status: never str(e), which may hold the URL."""
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {int(e.code)}"
+    return type(e).__name__
+
+
+def word(v, n=32):
+    return v if isinstance(v, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,%d}" % n, v) else "?"
+
+
+def sha12(v):
+    return v[:12] if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{12,64}", v) else None
+
+
+def hostname():
+    h = socket.gethostname()
+    return h if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}", h) else "?"
+
+
+def stamp(t):
+    return f"<t:{int(t)}:f>"
+
+
+def duration(s):
+    s = max(0, int(s))
+    return f"{s // 3600} h {s % 3600 // 60} min"
+
+
+# --- inputs -------------------------------------------------------------------------------
+
+def read_bytes(path, cap=MAX_FILE):
+    """A regular file's bytes, opened without following a symlink, or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            data = f.read(cap + 1)
+        return data if len(data) <= cap else None
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def read_json(path):
+    data = read_bytes(path)
+    if data is None:
+        return None
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def secrets_file():
+    cd = os.environ.get("CREDENTIALS_DIRECTORY")
+    return os.path.join(cd, CRED_NAME) if cd else SECRETS_PATH
+
+
+def read_urls(path):
+    """(discord, ping, {key: configured|UNCONFIGURED|MALFORMED}). A malformed value is blank."""
+    vals = {}
+    data = read_bytes(path, 8192)
+    if data is not None:
+        for line in data.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip().strip('"').strip("'")
+    out, notes = [], {}
+    for key, rx in URL_KEYS:
+        v = vals.get(key, "")
+        if not v:
+            notes[key] = "UNCONFIGURED"
+            out.append(None)
+        elif rx.fullmatch(v):
+            notes[key] = "configured"
+            out.append(v)
+        else:
+            notes[key] = "MALFORMED"
+            out.append(None)
+    return out[0], out[1], notes
+
+
+def run_cmd(argv):
+    """(exit, stdout) of a fixed command, or (None, '') if it could not run."""
+    try:
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=CMD_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+ERR_LINE_MAX = 160
+
+
+def first_line(data):
+    """The first non-blank line of a command's output, printable ASCII only, cut to ERR_LINE_MAX:
+    it goes into a --dry-run verdict."""
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = re.sub(r"[^\x20-\x7e]", "?", line.strip())
+        if line:
+            return line[:ERR_LINE_MAX]
+    return ""
+
+
+def run_cmd_err(argv):
+    """(exit, stdout, first line of stderr) of a fixed command, or (None, '', class name) if it
+    could not run. For --dry-run's verdicts and active_state(); the other timer-run calls use
+    run_cmd."""
+    try:
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=CMD_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, "", err_name(e)
+    return p.returncode, p.stdout.decode("utf-8", "replace"), first_line(p.stderr)
+
+
+def active_state(unit):
+    """The unit's ActiveState word, or None when systemctl show fails. A failure, or exit 0 with
+    no state printed, writes one line to stderr, which a timer run's journal keeps: an unreadable
+    unit is otherwise silent outside --dry-run (#51 I1)."""
+    rc, out, err = run_cmd_err(["systemctl", "show", "-p", "ActiveState", "--value", unit])
+    where = f"adsb-health: systemctl show {unit}"
+    if rc is None:
+        print(f"{where} could not run: {err}", file=sys.stderr)
+    elif rc != 0:
+        print(f"{where} exited {rc}" + (f": {err}" if err else ""), file=sys.stderr)
+    elif not out.strip():
+        print(f"{where} printed no state", file=sys.stderr)
+    return out.strip() if rc == 0 else None
+
+
+def parse_iso(v):
+    if not isinstance(v, str):
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        return None
+    return d.timestamp()
+
+
+def disk(archive):
+    try:
+        a, r = os.stat(archive), os.stat("/")
+    except OSError:
+        return {"mounted": False, "free": None}
+    if a.st_dev == r.st_dev:
+        return {"mounted": False, "free": None}
+    try:
+        v = os.statvfs(archive)
+    except OSError:
+        return {"mounted": True, "free": None}
+    return {"mounted": True, "free": v.f_bavail * v.f_frsize}
+
+
+def boot_id():
+    data = read_bytes("/proc/sys/kernel/random/boot_id", 64)
+    b = data.decode("ascii", "replace").strip() if data else ""
+    return b if re.fullmatch(r"[0-9a-f-]{32,36}", b) else None
+
+
+def boot_time(now):
+    data = read_bytes("/proc/uptime", 64)
+    try:
+        return now - float(data.split()[0])
+    except (AttributeError, IndexError, ValueError):
+        return None
+
+
+def journal_lines(argv):
+    rc, out = run_cmd(argv)
+    if rc != 0:
+        return None
+    entries = []
+    for line in out.splitlines()[:20000]:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            entries.append(e)
+    return entries
+
+
+def classify(entry):
+    """(kind, word) for a tagged line, else None. Only known words, only from the trusted field."""
+    msg, unit = entry.get("MESSAGE"), entry.get("_SYSTEMD_UNIT")
+    if not isinstance(msg, str):
+        return None
+    if unit == OPENER_UNIT:
+        m = re.match(r"(?:<[0-7]>)?ADSB-HOME-UPDATE ([a-z][a-z-]{0,39}): ", msg)
+        if m and m.group(1) in KNOWN:
+            return ("opener", m.group(1))
+    elif unit == UPDATE_UNIT and re.match(r"(?:<[0-7]>)?ADSB-UPDATE-SKIPPED rewind: ", msg):
+        return ("update", "rewind")
+    return None
+
+
+def journal_events(cursor, last_ts, now):
+    """The tagged lines since the saved cursor, or since 26 h ago (deduplicated by time) when the
+    cursor is lost. Returns (events [(usec, kind, word)], new cursor, newest usec, ok), ok False
+    when journalctl failed (the timer's run goes on with no events; --dry-run fails on it)."""
+    base = ["journalctl", "-q", "--no-pager", "-o", "json", "--output-fields=MESSAGE,_SYSTEMD_UNIT",
+            f"_SYSTEMD_UNIT={OPENER_UNIT}", f"_SYSTEMD_UNIT={UPDATE_UNIT}"]
+    entries = None
+    fallback = True
+    if isinstance(cursor, str) and re.fullmatch(r"[\x21-\x7e]{1,512}", cursor):
+        entries = journal_lines(base + [f"--after-cursor={cursor}"])
+        fallback = entries is None
+    if entries is None:
+        entries = journal_lines(base + [f"--since=@{int(now - JOURNAL_FALLBACK_S)}"])
+    ok = entries is not None
+    entries = entries or []
+    events, new_cursor, newest = [], cursor, last_ts or 0
+    for e in entries:
+        try:
+            ts = int(e.get("__REALTIME_TIMESTAMP", "0"))
+        except ValueError:
+            continue
+        c = e.get("__CURSOR")
+        if isinstance(c, str):
+            new_cursor = c
+        if fallback and ts <= (last_ts or 0):
+            continue
+        newest = max(newest, ts)
+        k = classify(e)
+        if k:
+            events.append((ts, k[0], k[1]))
+    return events, new_cursor, newest, ok
+
+
+def prev_boot_clean(prev_id):
+    """True: the boot ended in a clean shutdown; False: it did not; None: not known."""
+    if not isinstance(prev_id, str):
+        return None
+    b = prev_id.replace("-", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", b):
+        return None
+    entries = journal_lines(["journalctl", "-q", "--no-pager", "-o", "json", "-b", b, "-n", "300",
+                             "--output-fields=MESSAGE_ID,_TRANSPORT,_PID,UNIT"])
+    if not entries:
+        return None
+    return boot_ended_clean(entries)
+
+
+def boot_ended_clean(entries):
+    for e in entries:
+        if e.get("_PID") == "1" and e.get("MESSAGE_ID") == UNIT_STARTED and e.get("UNIT") in SHUTDOWN_TARGETS:
+            return True
+    last = entries[-1]
+    return last.get("MESSAGE_ID") == JOURNAL_STOP and last.get("_TRANSPORT") == "driver"
+
+
+def gather(now, archive=ARCHIVE):
+    busy = any(active_state(u) in ("active", "activating", "deactivating") for u in WINDOW_UNITS) \
+        or active_state(UPDATE_UNIT) == "activating"
+    return {
+        "host": hostname(),
+        "writer": read_json(WRITER_JSON),
+        "writer_active": active_state(WRITER_UNIT),
+        "window_busy": busy,
+        "status": read_json(STATUS_JSON),
+        "disk": disk(archive),
+        "boot_id": boot_id(),
+        "boot_time": boot_time(now),
+        "prev_clean": None,
+        "events": [],
+    }
+
+
+DRY_RUN_UNREADABLE = 3   # --dry-run's exit when an input it must read cannot be read
+
+
+def file_verdict(path, read):
+    """For --dry-run: "ok" (read is not None), "absent" (nothing at the path yet, as on a rig
+    whose writer has never recorded: printed, never a failure), or "UNREADABLE (...)"."""
+    if read is not None:
+        return "ok"
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    except OSError as e:
+        return f"UNREADABLE ({err_name(e)})"
+    return "UNREADABLE (cannot open, not a regular file, too large, or not a JSON object)"
+
+
+def journal_verdict(events_ok):
+    """For --dry-run: the tagged-line query ran, and at least one entry of this boot is visible.
+    The second is what proves the system journal readable: journalctl run without access to it
+    can exit 0 with nothing, which reads the same as a quiet night."""
+    if not events_ok:
+        return "UNREADABLE (journalctl failed)"
+    entries = journal_lines(["journalctl", "-q", "--no-pager", "-o", "json", "-b", "-n", "1",
+                             "--output-fields=MESSAGE"])
+    if entries is None:
+        return "UNREADABLE (journalctl failed)"
+    if not entries:
+        return "UNREADABLE (no entry of this boot visible: the system journal is not readable)"
+    return "ok"
+
+
+def unit_verdict(unit):
+    """For --dry-run: "ok" when systemctl show exits 0 with a known ActiveState word for the
+    unit, else "UNREADABLE (...)" with systemctl's first stderr line. Exit 0 with nothing printed
+    is unreadable too: it would read as no state at all."""
+    rc, out, err = run_cmd_err(["systemctl", "show", "-p", "ActiveState", "--value", unit])
+    where = f"systemctl show {unit}"
+    if rc is None:
+        return f"UNREADABLE ({where} could not run: {err})"
+    if rc != 0:
+        return f"UNREADABLE ({where} exited {rc}" + (f": {err})" if err else ")")
+    state = out.strip()
+    if not state:
+        return f"UNREADABLE ({where} printed no state)"
+    if state not in ACTIVE_STATES:
+        return f"UNREADABLE ({where} printed an unknown state: {first_line(state.encode())[:40]})"
+    return "ok"
+
+
+def systemctl_verdict():
+    """For --dry-run: every unit in STATE_UNITS judged by unit_verdict; the first failure, and
+    how many more, or "ok"."""
+    bad = [v for v in (unit_verdict(u) for u in STATE_UNITS) if v != "ok"]
+    if not bad:
+        return "ok"
+    return bad[0] + (f" (and {len(bad) - 1} more unit(s))" if len(bad) > 1 else "")
+
+
+def identity_verdict():
+    """For --dry-run: ("uid=N(name)", True), or ("UNLISTED (...)", False) when the uid has no
+    passwd entry (a dynamic user on a rig with passwd: files only, as which systemctl show failed
+    on a stationary rig: verified from runs by hand there, 2026-11-30, recorded in docs/RULINGS.md's
+    entry "2026-11-30 21:14 — the health sender's sandbox user"). Belief, not verified: the
+    system bus refuses a peer whose uid has no passwd entry."""
+    uid = os.getuid()
+    try:
+        name = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"UNLISTED (uid {uid} has no passwd entry)", False
+    return f"uid={uid}({name})", True
+
+
+def privileges_verdict(data=None):
+    """For --dry-run: ("NoNewPrivs 1, CapEff 0", True) when /proc/self/status shows no new
+    privileges and no effective capability, as the unit's sandbox sets; else a NOT CONFINED or
+    UNREADABLE line and False."""
+    if data is None:
+        data = read_bytes("/proc/self/status", 64 * 1024)
+    if data is None:
+        return "UNREADABLE (/proc/self/status)", False
+    f = {}
+    for line in data.decode("ascii", "replace").splitlines():
+        k, _, v = line.partition(":")
+        if k in ("NoNewPrivs", "CapEff"):
+            f[k] = v.strip()
+    nnp, cap = f.get("NoNewPrivs"), f.get("CapEff")
+    if nnp is None or cap is None or not re.fullmatch(r"[0-9]+", nnp) or not re.fullmatch(r"[0-9a-fA-F]{1,32}", cap):
+        return "UNREADABLE (no NoNewPrivs or CapEff in /proc/self/status)", False
+    capword = "0" if int(cap, 16) == 0 else cap
+    line = f"NoNewPrivs {nnp}, CapEff {capword}"
+    if nnp == "1" and capword == "0":
+        return line, True
+    return f"NOT CONFINED ({line})", False
+
+
+def state_dir_verdict(state_path, under_unit=None):
+    """For --dry-run: ("writable (...)", True) when a probe file can be created and removed in the
+    state file's directory, else an UNWRITABLE line and False. Only under the unit (STATE_DIRECTORY
+    set, as StateDirectory= sets it): run by hand as root, the directory is not probed, so root
+    never makes a file there. The probe is a new name (O_EXCL), never state.json, and is removed."""
+    if under_unit is None:
+        under_unit = bool(os.environ.get("STATE_DIRECTORY"))
+    d = os.path.dirname(state_path) or "."
+    if not under_unit:
+        return f"not probed ({d}; no STATE_DIRECTORY, so not under the unit)", True
+    probe = os.path.join(d, f".dry-run-probe.{os.getpid()}")
+    try:
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.unlink(probe)  # before anything else, so a run killed here leaves no probe behind
+        finally:
+            os.close(fd)
+    except OSError as e:
+        return f"UNWRITABLE ({d}: {type(e).__name__} {e.errno})", False
+    return f"writable ({d}: a probe file made and removed)", True
+
+
+def dry_run_inputs(obs, events_ok):
+    """[(input, verdict)] for --dry-run, each verdict as file_verdict's."""
+    return [
+        ("health.secrets", file_verdict(secrets_file(), read_bytes(secrets_file(), 8192))),
+        ("writer.json", file_verdict(WRITER_JSON, obs["writer"])),
+        ("status.json", file_verdict(STATUS_JSON, obs["status"])),
+        ("systemctl", systemctl_verdict()),
+        ("journal", journal_verdict(events_ok)),
+    ]
+
+
+# --- the state machine --------------------------------------------------------------------
+
+def new_state():
+    return {"schema": SCHEMA, "boot_id": None, "applied_announced": None, "daily_date": None,
+            "cursor": None, "journal_ts": 0, "journal": {"clock_not_ready": False, "rewind": False},
+            "held": 0, "held_night": None, "clock": {"word": None, "since": None, "seen": None},
+            "fetch_failed": 0, "fetch_failed_night": None,
+            "levels": {}, "unsent": [],
+            "start_pending": False, "discord_fail_since": None, "warned": None}
+
+
+def new_level():
+    return {"open": False, "announced": False, "since": None, "first_bad": None, "bad": 0, "ok": 0,
+            "entries": [], "flap": False, "flap_said": False, "detail": ""}
+
+
+def writer_down(obs, now):
+    """True, False, or None (no judgment: a window or an update has the writer off on purpose)."""
+    if obs["window_busy"]:
+        return None
+    w = obs["writer"]
+    if obs["writer_active"] is not None and obs["writer_active"] != "active":
+        return True
+    if w is None or w.get("state") != "recording":
+        return True
+    t = parse_iso(w.get("updated_at"))
+    return t is None or now - t > STALE_S
+
+
+def clock_reading(obs, now):
+    """The writer's latest clock word, or None if there is no fresh one."""
+    w = obs["writer"]
+    if w is None or obs["window_busy"]:
+        return None
+    t = parse_iso(w.get("updated_at"))
+    if t is None or now - t > STALE_S:
+        return None
+    c = w.get("clock")
+    s = c.get("state") if isinstance(c, dict) else None
+    return s if s in ("SYNCED", "COARSE", "HOLDOVER", "UNSYNCED") else None
+
+
+def raw_conditions(state, obs, now, cfg):
+    raw = {}
+    raw["writer_down"] = writer_down(obs, now)
+    d = obs["disk"]
+    raw["archive_unmounted"] = not d["mounted"]
+    if d["mounted"] and d["free"] is not None:
+        thr = cfg["min_free_gb"] / 2 * GIB
+        lv = state["levels"].get("disk_low")
+        if lv and lv["open"]:
+            thr *= DISK_CLEAR
+        raw["disk_low"] = d["free"] < thr
+    else:
+        raw["disk_low"] = None
+    r = clock_reading(obs, now)
+    ck = state["clock"]
+    if r is not None:
+        # A gap with no fresh reading (the writer stopped, a window, a reboot) ends the stretch:
+        # the same word after it is not proof the clock held that state all along.
+        seen = ck.get("seen")
+        if r != ck["word"] or seen is None or now - seen > CLOCK_GAP_S:
+            ck["word"], ck["since"] = r, now
+        ck["seen"] = now
+    if r is None:
+        raw["clock_holdover"] = raw["clock_coarse"] = None
+    else:
+        long_enough = now - ck["since"] >= CLOCK_ALERT_S
+        raw["clock_holdover"] = r == "HOLDOVER" and long_enough
+        raw["clock_coarse"] = (r == "COARSE" and long_enough) and not cfg["coarse_is_normal"]
+    st = obs["status"]
+    res = st.get("result") if st else None
+    # incomplete: a first build that failed or was cut short, which update.sh leaves in status.json
+    # until a build completes. (running never persists: its exit trap rewrites it to failed or
+    # incomplete before write_status, and a power cut leaves the previous run's file.)
+    raw["update_failed"] = (True if res in ("rolled_back", "failed", "incomplete")
+                            else False if res == "applied" else None)
+    raw["clock_not_ready"] = state["journal"]["clock_not_ready"]
+    raw["rewind_refused"] = state["journal"]["rewind"]
+    raw["held_nights"] = state["held"] >= HELD_ALERT
+    raw["fetch_failed"] = state["fetch_failed"] >= FETCH_ALERT
+    return raw
+
+
+def night(usec, localtime):
+    """The night a journal line (__REALTIME_TIMESTAMP, µs) belongs to: the local date at its start,
+    noon to noon, so a late-evening boot firing and the 04:30 run after it are one night."""
+    return time.strftime("%Y-%m-%d", localtime(usec / 1e6 - 12 * 3600))
+
+
+def apply_events(state, events, localtime=time.localtime):
+    j = state["journal"]
+    for ts, kind, w in sorted(events):
+        if kind == "opener":
+            if w not in SILENT:
+                j["clock_not_ready"] = w == "clock-not-ready"
+                j["rewind"] = w == "rewind-refused"
+            if w in HELD:
+                n = night(ts, localtime)
+                if state.get("held_night") != n:
+                    state["held"] += 1
+                    state["held_night"] = n
+            elif w in RESET:
+                state["held"] = 0
+                state["held_night"] = None
+            # fetch_failed_night: the last night judged, counted as failed or seen to fetch. A
+            # fetched night is marked, not cleared to None, so a fetch-failed line of the same
+            # night after it does not count (the comment above FETCHED).
+            if w == "fetch-failed":
+                n = night(ts, localtime)
+                if state.get("fetch_failed_night") != n:
+                    state["fetch_failed"] += 1
+                    state["fetch_failed_night"] = n
+            elif w in FETCHED:
+                state["fetch_failed"] = 0
+                state["fetch_failed_night"] = night(ts, localtime)
+        elif kind == "update" and w == "rewind":
+            j["rewind"] = True
+
+
+def debounce(state, key, lv, raw, now):
+    if raw is None:
+        return
+    if raw:
+        lv["ok"] = 0
+        lv["bad"] += 1
+        if lv["bad"] == 1:
+            lv["first_bad"] = now
+        if not lv["open"] and lv["bad"] >= ENTER_RUNS:
+            lv["open"], lv["since"] = True, lv["first_bad"]
+            lv["entries"] = [t for t in lv["entries"] if now - t < FLAP_WINDOW_S] + [now]
+            if len(lv["entries"]) >= FLAP_ENTRIES and not lv["flap"]:
+                lv["flap"], lv["flap_said"] = True, False
+    else:
+        lv["bad"] = 0
+        lv["ok"] += 1
+        if lv["open"] and lv["ok"] >= CLEAR_RUNS:
+            lv["open"] = False
+            if not lv["announced"] and not lv["flap"]:
+                state["unsent"].append([key, lv["since"], now])
+
+
+def detail(key, obs):
+    st = obs["status"] or {}
+    if key == "update_failed":
+        rb = st.get("rollback")
+        rbr = rb.get("result") if isinstance(rb, dict) else None
+        s = f"{word(st.get('result'))} {sha12(st.get('candidate_rev')) or '?'}"
+        t = parse_iso(st.get("finished_at"))
+        if t:
+            s += f" at {stamp(t)}"
+        if rbr not in (None, "ok"):
+            s += f"; THE ROLLBACK ITSELF {word(rbr).upper()}: the rig needs a hand"
+        return s
+    if key == "disk_low" and obs["disk"]["free"] is not None:
+        return f"{obs['disk']['free'] / GIB:.1f} GiB free"
+    return ""
+
+
+def step(state, obs, now, cfg, fresh):
+    """One run's decisions. Mutates state; returns (lines, commits, raw, open keys). A commit is
+    applied only once Discord took the post (HTTP 2xx)."""
+    localtime = cfg.get("localtime", time.localtime)
+    apply_events(state, obs["events"], localtime)
+    raw = raw_conditions(state, obs, now, cfg)
+    levels = state["levels"]
+    for key in LABELS:
+        lv = levels.setdefault(key, new_level())
+        if fresh:
+            lv["open"] = raw[key] is True
+            lv["announced"] = lv["open"]
+            lv["bad"] = ENTER_RUNS if raw[key] else 0
+            lv["since"] = lv["first_bad"] = now if lv["open"] else None
+        else:
+            debounce(state, key, lv, raw[key], now)
+        if lv["open"] and not lv["announced"]:
+            lv["detail"] = detail(key, obs)
+    lines, commits = [], []
+    applied = sha12((obs["status"] or {}).get("applied_rev"))
+    open_keys = [k for k in LABELS if levels[k]["open"]]
+
+    if fresh:
+        state["boot_id"] = obs["boot_id"]
+        state["applied_announced"] = applied
+        state["start_pending"] = True
+    if state["start_pending"]:
+        lines.append(f"Health sender started, running {applied or '?'}; {len(open_keys)} open"
+                     + (": " + "; ".join(LABELS[k] for k in open_keys) if open_keys else ""))
+        commits.append(lambda: state.__setitem__("start_pending", False))
+
+    if not fresh and obs["boot_id"] and state["boot_id"] != obs["boot_id"]:
+        how = {True: "clean shutdown", False: "unclean: power loss or watchdog"}.get(
+            obs["prev_clean"], "whether the last shutdown was clean is not known (the previous boot's journal was not readable)")
+        at = f" at {stamp(obs['boot_time'])}" if obs["boot_time"] else ""
+        lines.append(f"Rebooted{at}: {how}")
+        b = obs["boot_id"]
+        commits.append(lambda: state.__setitem__("boot_id", b))
+
+    if applied and applied != state["applied_announced"]:
+        if state["applied_announced"] is None:
+            state["applied_announced"] = applied
+        else:
+            lines.append(f"Update applied: now running {applied}")
+            commits.append(lambda: state.__setitem__("applied_announced", applied))
+
+    for key in LABELS:
+        lv = levels[key]
+        if lv["flap"]:
+            if not lv["flap_said"]:
+                lines.append(f"FLAPPING: {LABELS[key]} opened {FLAP_ENTRIES} times in 24 h; quiet until the daily post")
+                commits.append(lambda lv=lv: lv.__setitem__("flap_said", True))
+            continue
+        if lv["open"] and not lv["announced"]:
+            d = f" ({lv['detail']})" if lv["detail"] else ""
+            lines.append(f"ALERT: {LABELS[key]}{d}, since {stamp(lv['since'])}")
+            commits.append(lambda lv=lv: lv.__setitem__("announced", True))
+        elif not lv["open"] and lv["announced"]:
+            lines.append(f"Back to normal: {LABELS[key]}, lasted {duration(now - (lv['since'] or now))}")
+            commits.append(lambda lv=lv: lv.__setitem__("announced", False))
+
+    if state["unsent"]:
+        for key, a, b in state["unsent"]:
+            lines.append(f"Was alerting: {LABELS.get(key, '?')} from {stamp(a)} to {stamp(b)}, cleared before it could be sent")
+        commits.append(lambda: state.__setitem__("unsent", []))
+
+    lt = localtime(now)
+    today = time.strftime("%Y-%m-%d", lt)
+    if lt.tm_hour >= DAILY_HOUR and state["daily_date"] != today:
+        if open_keys:
+            s = f"Daily status, running {applied or '?'}: {len(open_keys)} open: " + "; ".join(LABELS[k] for k in open_keys)
+        else:
+            s = f"Daily status, running {applied or '?'}: all clear"
+        if cfg["coarse_is_normal"] and state["clock"]["word"] == "COARSE":
+            s += "; clock COARSE (expected on this rig)"
+        if state["held"]:
+            s += f"; update held {state['held']} night(s) in a row"
+        lines.append(s)
+
+        def daily():
+            state["daily_date"] = today
+            for lv in levels.values():
+                lv["flap"] = lv["flap_said"] = False
+                lv["entries"] = []
+                lv["announced"] = lv["open"]
+        commits.append(daily)
+    return lines, commits, raw, open_keys
+
+
+def content(host, lines):
+    s = f"**{host}**\n" + "\n".join(lines)
+    if len(s) > MAX_CONTENT:
+        s = s[:MAX_CONTENT - 14] + "\n(truncated)"
+    return s
+
+
+def ping_fails(state, now):
+    if any(lv["open"] for lv in state["levels"].values()):
+        return True
+    f = state.get("discord_fail_since")
+    return f is not None and now - f >= DISCORD_FAIL_S
+
+
+# --- the network --------------------------------------------------------------------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None  # a 3xx then raises HTTPError: a redirect is refused, never followed
+
+
+def _opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                       urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+
+def post(url, body, ctype):
+    """(ok, 'HTTP nnn' or an exception's class name). Never raises; never says the URL."""
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": ctype, "User-Agent": UA})
+    try:
+        with _opener().open(req, timeout=NET_TIMEOUT_S) as r:
+            code = r.status
+            r.read(4096)
+        return 200 <= code < 300, f"HTTP {code}"
+    except Exception as e:  # noqa: BLE001 - logged by class name only, by design
+        return False, err_name(e)
+
+
+def post_discord(url, text):
+    body = json.dumps({"content": text, "allowed_mentions": {"parse": []}}).encode()
+    return post(url, body, "application/json")
+
+
+def post_ping(url, fail, body):
+    return post(url + ("/fail" if fail else ""), body.encode("ascii", "replace")[:1000], "text/plain")
+
+
+# --- state on disk ------------------------------------------------------------------------
+
+def load_state(path):
+    s = read_json(path)
+    if s is None or s.get("schema") != SCHEMA:
+        return new_state(), True
+    base = new_state()
+    # Keys added within schema 1 take their defaults, so an upgraded rig keeps its held count and
+    # open alerts rather than starting over (a schema bump would read as a first run).
+    for k in ADDED_KEYS:
+        if k not in s:
+            s[k] = base[k]
+    for k, v in base.items():
+        if not isinstance(s.get(k), type(v)) and v is not None:
+            return new_state(), True
+    return s, False
+
+
+def save_state(path, state):
+    d = os.path.dirname(path) or "."
+    tmp = path + ".tmp"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    dfd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def deliver(path, state, discord, host, lines, commits, now):
+    """Post the run's lines and save the state; (what Discord said, whether the state was saved).
+    The state is saved first: a state that cannot be saved is never posted from, since its commits
+    would not stick and every run would post the same lines again."""
+    if not (lines and discord):
+        # No post is tried, so none is being lost: an earlier stretch of refusals no longer counts.
+        state["discord_fail_since"] = None
+    try:
+        save_state(path, state)
+    except OSError as e:
+        log(f"state not saved ({err_name(e)}): nothing posted", 3)
+        return "not sent (state not saved)", False
+    if not lines:
+        return "nothing to post", True
+    if not discord:
+        return "not sent (no webhook)", True
+    ok, said = post_discord(discord, content(host, lines))
+    if ok:
+        for c in commits:
+            c()
+        state["discord_fail_since"] = None
+    else:
+        if state["discord_fail_since"] is None:
+            state["discord_fail_since"] = now
+        log(f"discord: {said}", 4)
+    try:
+        save_state(path, state)
+    except OSError as e:
+        log(f"state not saved after the post ({err_name(e)})", 3)
+        return said, False
+    return said, True
+
+
+# --- the runs -----------------------------------------------------------------------------
+
+def run(args):
+    now = time.time()
+    cfg = {"min_free_gb": args.min_free_gb, "coarse_is_normal": args.coarse_is_normal == "true"}
+    discord, ping, notes = read_urls(secrets_file())
+
+    if args.test:
+        host = hostname()
+        rc = 0
+        if discord:
+            ok, what = post_discord(discord, content(host, ["Test post from adsb-health --test"]))
+            rc |= 0 if ok else 1
+        else:
+            what = notes["DISCORD_WEBHOOK_URL"]
+        print(f"discord: {what}")
+        if ping:
+            ok, what = post_ping(ping, False, "test")
+            rc |= 0 if ok else 1
+        else:
+            what = notes["HEALTHCHECKS_PING_URL"]
+        print(f"ping: {what}")
+        return rc
+
+    if args.dry_run:
+        # No state is opened: root never reads a file the sender's own user writes.
+        state, fresh = new_state(), True
+    else:
+        state, fresh = load_state(args.state)
+    obs = gather(now)
+    if not fresh and obs["boot_id"] and state["boot_id"] != obs["boot_id"]:
+        obs["prev_clean"] = prev_boot_clean(state["boot_id"])
+    obs["events"], cursor, newest, events_ok = journal_events(state["cursor"], state["journal_ts"], now)
+    state["cursor"], state["journal_ts"] = cursor, newest
+    try:
+        lines, commits, raw, open_keys = step(state, obs, now, cfg, fresh)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # A state this version cannot read is a first run (the header), not a crash every 5 min.
+        log("state unreadable by this version: starting fresh", 4)
+        state, fresh = new_state(), True
+        state["cursor"], state["journal_ts"] = cursor, newest
+        lines, commits, raw, open_keys = step(state, obs, now, cfg, fresh)
+
+    if args.dry_run:
+        for key, _ in URL_KEYS:
+            print(f"url {key}: {notes[key]}")
+        for key in LABELS:
+            v = raw[key]
+            # Not a verdict: it is from this run's 26 h of journal and an empty state, without the
+            # counts a timer's run carries over.
+            print(f"condition {key}: not judged (from this run alone: "
+                  f"{'no reading' if v is None else 'would alert' if v else 'would not alert'})")
+        d = obs["disk"]
+        free = "?" if d["free"] is None else f"{d['free'] / GIB:.1f}"
+        print(f"archive: {'mounted' if d['mounted'] else 'NOT MOUNTED'}, {free} GiB free; "
+              f"alert below {cfg['min_free_gb'] / 2:g} GiB")
+        print(f"clock: {state['clock']['word'] or 'no fresh reading'}; coarse_is_normal: {str(cfg['coarse_is_normal']).lower()}")
+        print(f"journal: {len(obs['events'])} tagged line(s) in the last 26 h; the dry run opens no "
+              "state, so the held-night and fetch-failed counts are not shown")
+        failed = 0
+        for name, verdict in dry_run_inputs(obs, events_ok):
+            print(f"input {name}: {verdict}")
+            failed += verdict.startswith("UNREADABLE")
+        for name, (line, ok) in (("identity", identity_verdict()), ("privileges", privileges_verdict()),
+                                 ("state directory", state_dir_verdict(args.state))):
+            print(f"{name}: {line}")
+            failed += not ok
+        print("dry run: nothing sent, state.json neither read nor written")
+        if failed:
+            print(f"dry run: {failed} check(s) failed: UNREADABLE, UNLISTED, NOT CONFINED or UNWRITABLE (above)")
+            return DRY_RUN_UNREADABLE
+        return 0
+
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    bad = [k for k, v in notes.items() if v != "configured"]
+    if bad and state["warned"] != today:
+        log("not configured: " + ", ".join(f"{k} {notes[k]}" for k in bad) + " (sudoedit " + SECRETS_PATH + ")", 4)
+        state["warned"] = today
+
+    said, saved = deliver(args.state, state, discord, obs["host"], lines, commits, now)
+
+    fail = not saved or ping_fails(state, now)
+    pinged = "no ping URL"
+    if ping:
+        st = obs["status"] or {}
+        body = (f"sha={sha12(st.get('applied_rev')) or '?'} result={word(st.get('result'))} "
+                f"gate={word(st.get('gate'))} open={','.join(open_keys) or 'none'}")
+        ok, pinged = post_ping(ping, fail, body)
+        if not ok:
+            log(f"ping: {pinged}", 4)
+    log(f"run: open={','.join(open_keys) or 'none'}; discord {said}; ping{'/fail' if fail else ''} {pinged}")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="adsb-health", description=__doc__)
+    ap.add_argument("--min-free-gb", type=float, default=1.0)
+    ap.add_argument("--coarse-is-normal", choices=("true", "false"), default="false")
+    ap.add_argument("--state", default=STATE_PATH)
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--test", action="store_true")
+    args = ap.parse_args(argv)
+    if os.geteuid() == 0 and not (args.dry_run or args.test):
+        print("adsb-health: a plain run as root is refused: its state.json would be root's, and the "
+              "unit's own user could not read it. Use --dry-run or --test by hand, or "
+              "systemctl start adsb-health.service.", file=sys.stderr)
+        return 2
+    sd = os.environ.get("STATE_DIRECTORY")
+    if sd and args.state == STATE_PATH:
+        args.state = os.path.join(sd.split(":")[0], "state.json")
+    try:
+        return run(args)
+    except Exception as e:  # noqa: BLE001 - class name only: a message may hold a URL
+        log(f"internal error: {type(e).__name__}", 3)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
