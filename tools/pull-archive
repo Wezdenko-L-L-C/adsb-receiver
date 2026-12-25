@@ -547,9 +547,10 @@ else
   if ((decode_rc != 0)); then
     echo "!!  ################################################################" >&2
     echo "!!  THE DECODE FOUND A PROBLEM (adsb-extract exit $decode_rc): see the '!! FAILS' lines above." >&2
-    echo "!!  A .torn file is expected after a power cut; a CRC-invalid frame, an empty file, or" >&2
-    echo "!!  frames with no valid DF17/18 is not. The files are moved and safe here; nothing on" >&2
-    echo "!!  the rig is affected." >&2
+    echo "!!  A .torn file is expected after a power cut; a CRC-invalid frame, an empty file," >&2
+    echo "!!  frames with no valid DF17/18, or 978 frames are not. The files are moved and safe here." >&2
+    echo "!!  978 frames mean 978 is reaching the rig's 1090 stream, and every new file will have them" >&2
+    echo "!!  until that is fixed on the rig: setup/steps/12-uat-decoder.sh --verify looks for the cause." >&2
     echo "!!  ################################################################" >&2
   fi
 fi

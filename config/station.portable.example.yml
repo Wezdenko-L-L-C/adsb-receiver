@@ -51,6 +51,13 @@ dongles:
   #    a zero: readsb can take those as a device index.
   adsb: "1090"
 
+  # The 978 UAT stick's serial (setup/steps/12-uat-decoder.sh), in quotes.
+  #    Usable: 1 to 32 letters, digits, - and _, starting with a letter or
+  #    digit. ⛔ Not the serial above, nor one that starts or ends with it:
+  #    readsb would match it too. null: no 978, and nothing for it is
+  #    installed. An edit takes effect when the steps next run.
+  uat: null
+
   # 🎒 Second radio on a portable rig is AIRBAND (rtl_airband) — RADIOS.md §3.
   #    Null if you are running a single-dongle rig, which you should be until
   #    the base rig is boring (BUILD.md §8 step 5).

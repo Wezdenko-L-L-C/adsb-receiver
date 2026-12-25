@@ -553,3 +553,232 @@ verify_units() {
   ((rc == 0)) || die "systemd-analyze verify rejected $what (exit $rc); see above"
   [[ -z $out ]] || die "systemd-analyze verify printed the lines above about $what (exit 0): a warning is not a pass (PLAN §9c); fix them in the step that writes them"
 }
+
+# enable_links <unit>: the enablement symlinks for <unit> (with its suffix, such
+# as readsb.service), one per line.
+enable_links() {
+  local l
+  for l in /etc/systemd/system/*.wants/"$1"; do
+    [[ -L $l ]] && printf '%s -> %s\n' "$l" "$(readlink "$l")"
+  done
+  return 0
+}
+
+# enabled_at_etc <unit file>: the unit that file defines is enabled, and every
+# enablement symlink for it points at that file, not at a copy elsewhere
+# (readsb-install's points at its /usr/lib copy).
+enabled_at_etc() {
+  local links
+  links=$(enable_links "${1##*/}")
+  [[ -n $links ]] || return 1
+  ! grep -qv -- "-> $1\$" <<<"$links"
+}
+
+# --- source builds at a pin, and their stamps -------------------------------------
+
+# Runtime state lives under here (PLAN §9d), the build stamps among it.
+ADSB_STATE_DIR=/var/lib/adsb-receiver
+ensure_state_dir() {
+  guard_path "$ADSB_STATE_DIR"
+  [[ -d $ADSB_STATE_DIR ]] || run install -d -m 0755 -o root -g root "$ADSB_STATE_DIR"
+}
+
+# git_at_pin <repo-url> <sha> <dir>: a checkout of exactly <sha>, detached, with
+# no stray files. Fetches the one commit, never a branch.
+#
+# It recovers from an earlier run that was killed or lost power, which would
+# otherwise fail every later one, deleting nothing outside <dir>:
+#   - a .git that git does not take for a repository (an init cut short) is
+#     removed and made again: git can read nothing out of it;
+#   - a repository with no origin (cut short after the init) is given one;
+#   - files a checkout cut short left in <dir> are overwritten (--force);
+#   - git's lock files are removed. ⚠️ That assumes no other git is at work in
+#     <dir>, which is this function's own: two steps run by hand at once over the
+#     same source would already spoil each other's build;
+#   - a repository git accepts but cannot work with (an index or objects a power
+#     cut left empty) shows only as a fetch, checkout or clean that fails. After
+#     any such failure, the commit is fetched once more into a new repository,
+#     which then replaces .git. A second failure ends the step.
+# With the network down, that second fetch fails too, and .git stays: 10-decoder
+# reads tar1090's HEAD from it, so a rollback to the old pin needs no network.
+git_at_pin() {
+  local url=$1 sha=$2 dir=$3 fresh=$3/.git-fresh head lock
+  guard_path "$dir"
+  if [[ -e $fresh ]]; then run rm -rf -- "$fresh"; fi
+  # --git-dir, not -C alone, which would go on to look for a repository in the directories above.
+  if [[ -d $dir/.git ]] && ! git --git-dir="$dir/.git" rev-parse --git-dir >/dev/null 2>&1; then
+    log "$dir/.git is not a whole repository (an earlier run cut short?); making it again"
+    run rm -rf -- "$dir/.git"
+  fi
+  if [[ ! -d $dir/.git ]]; then
+    run mkdir -p "$dir"
+    run git -C "$dir" init -q
+  fi
+  while IFS= read -r -d '' lock; do
+    log "an earlier git left a lock file behind"
+    run rm -f -- "$lock"
+  done < <(find "$dir/.git" -name '*.lock' -type f -print0)
+  if git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+    run git -C "$dir" remote set-url origin "$url"
+  else
+    run git -C "$dir" remote add origin "$url"
+  fi
+  if ! { fetch_pin "$dir" "$sha" && checkout_pin "$dir" "$sha"; }; then
+    log "git could not bring $dir to $sha (its messages are above); trying once more with a new repository"
+    run mkdir -- "$fresh"
+    run git -C "$fresh" init -q
+    run git -C "$fresh" remote add origin "$url"
+    fetch_pin "$fresh" "$sha" \
+      || die "could not fetch $sha from $url, with a new repository either; git's messages are above. Is the network up? $dir/.git was left as it was"
+    run rm -rf -- "$dir/.git"
+    run mv -T -- "$fresh/.git" "$dir/.git"
+    run rmdir -- "$fresh"
+    checkout_pin "$dir" "$sha" \
+      || die "could not check out $sha in $dir, from a new repository either; git's messages are above. Is the disk full or failing?"
+  fi
+  head=$(git -C "$dir" rev-parse HEAD)
+  [[ $head == "$sha" ]] || die "$dir is at $head after the checkout, not the pin $sha"
+  log "$dir is at the pin $sha"
+}
+
+# fetch_pin and checkout_pin <dir> <sha>: git_at_pin's two halves. They return 1 on a failure, each
+# command checked, because set -e is off inside a condition.
+fetch_pin() {
+  run git -C "$1" fetch -q --depth 1 origin "$2" || return 1
+}
+checkout_pin() {
+  run git -C "$1" checkout -q --force --detach "$2" || return 1
+  run git -C "$1" clean -q -fdx || return 1
+}
+
+# stamp_field <file> <key>: the rest of the "key value..." line; empty if absent.
+stamp_field() {
+  awk -v k="$2" '$1 == k { sub(/^[^ ]+ /, ""); print; exit }' "$1" 2>/dev/null || true
+}
+
+sha256_of() {
+  sha256sum "$1" 2>/dev/null | awk '{ print $1 }'
+}
+
+# --- the RTL-SDR sticks -----------------------------------------------------------
+
+# Every USB device, in sysfs (sdr_on_usb, scan_sticks). The tests point it elsewhere.
+USB_DEVICES=/sys/bus/usb/devices
+
+# An RTL2832U on USB: Realtek 0bda, product 2838 or 2832. Read from sysfs, so no
+# lsusb is needed. Prints the matches, "<device> <vendor>:<product>", one per line.
+sdr_on_usb() {
+  local d v p
+  for d in "$USB_DEVICES"/*; do
+    [[ -f $d/idVendor && -f $d/idProduct ]] || continue
+    # A device whose IDs cannot be read is skipped, whatever the reason (most
+    # likely it has just left the bus), and cat's message is kept off the output. (An
+    # empty v or p would fail the vendor test anyway; this makes the skip explicit.)
+    v=$(cat "$d/idVendor" 2>/dev/null) || continue
+    p=$(cat "$d/idProduct" 2>/dev/null) || continue
+    if [[ $v == 0bda && ( $p == 2838 || $p == 2832 ) ]]; then
+      printf '%s %s:%s\n' "$(basename "$d")" "$v" "$p"
+    fi
+  done
+}
+
+# printable <text>: a stick's serial made safe to print. Anyone can program an
+# EEPROM, so the text is untrusted: anything outside a serial's plain
+# characters prints as "?", and an empty serial as "(none)".
+printable() {
+  local LC_ALL=C
+  local s=${1:0:40}
+  s=${s//[^A-Za-z0-9._-]/?}
+  printf '%s\n' "${s:-(none)}"
+}
+
+# scan_sticks: every RTL2832U on USB, from sysfs, opening none. Sets
+# STICK_DEVS and STICK_SERIALS, index for index; a stick with no serial string
+# has no `serial` file, and gets "".
+STICK_DEVS=()
+STICK_SERIALS=()
+scan_sticks() {
+  local d s _
+  STICK_DEVS=()
+  STICK_SERIALS=()
+  while read -r d _; do
+    # cat, not $(<file): on bash 5.2 a $(<file) that cannot open its file
+    # ends the script under set -e, whatever || follows.
+    s=$(cat "$USB_DEVICES/$d/serial" 2>/dev/null) || s=
+    STICK_DEVS+=("$d")
+    STICK_SERIALS+=("$s")
+  done < <(sdr_on_usb)
+}
+
+# sticks_text: what scan_sticks found, as one printable line.
+sticks_text() {
+  local i out=''
+  for i in "${!STICK_DEVS[@]}"; do
+    out+="${out:+, }${STICK_DEVS[i]} serial $(printable "${STICK_SERIALS[i]}")"
+  done
+  printf '%s\n' "${out:-(none)}"
+}
+
+# count_serial <serial>: how many of the sticks scan_sticks found carry it.
+count_serial() {
+  local s n=0
+  for s in "${STICK_SERIALS[@]}"; do
+    if [[ $s == "$1" ]]; then n=$((n + 1)); fi
+  done
+  printf '%s\n' "$n"
+}
+
+# read_dongles adsb|uat: print dongles.adsb or dongles.uat, as written and
+# unchecked. Exits 3 when it is null or absent, 4 when it is a list or a mapping.
+# read_dongles owner <serial>: print the dongles key, other than adsb, whose
+# value is this serial; nothing if none is. It reads whatever keys are there,
+# so a radio added to station.yml later is covered.
+# ⚠️ BaseLoader, not station_get's safe_load: it keeps a scalar as the text
+#    written, where safe_load makes an unquoted 00000001 1 and 00001000 512.
+#    So null is known by its spellings, and a quoted "null" is null too.
+read_dongles() {
+  local f
+  f=$(station_file) || die "no station.yml: copy a config/station.*.example.yml to config/station.yml"
+  python3 - "$f" "$@" <<'PY'
+import sys, yaml
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+with open(sys.argv[1], "rb") as fh:
+    node = yaml.load(fh, Loader=yaml.BaseLoader)
+dongles = node.get("dongles") if isinstance(node, dict) else None
+if not isinstance(dongles, dict):
+    dongles = {}
+dongles = {k: v for k, v in dongles.items() if v not in ("", "null", "Null", "NULL", "~")}
+want = sys.argv[2]
+if want in ("adsb", "uat"):
+    if want not in dongles:
+        sys.exit(3)
+    if not isinstance(dongles[want], str):
+        sys.exit(4)
+    print(dongles[want])
+elif want == "owner":
+    for key, value in dongles.items():
+        if key != "adsb" and value == sys.argv[3]:
+            print(key)
+            break
+else:
+    sys.exit("read_dongles: no such reading: " + want)
+PY
+}
+
+# uat_serial_usable <text>: true if a dongles.uat value fits the fixed pattern
+# that lets it into a udev rule (PLAN, "The pin, the build and the config" and
+# the rule's own entry): 1 to 32 letters, digits, "-" and "_", starting with a
+# letter or digit. No dot, unlike dongles.adsb's pattern (step 10). It judges the
+# text only; what an unusable or doubled serial means is the calling step's.
+uat_serial_usable() {
+  local LC_ALL=C
+  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]]
+}
+
+# uat_serial_clashes <uat> <adsb>: true if a dongles.uat value is the dongles.adsb one, or starts or
+# ends with it. readsb matches --device exactly, then as a prefix, then as a suffix (10-decoder), so
+# with the 1090 stick out it could open such a 978 stick. Quoted, <adsb> is compared as plain text;
+# an empty one clashes with nothing.
+uat_serial_clashes() {
+  [[ -n $2 && ( $1 == "$2"* || $1 == *"$2" ) ]]
+}

@@ -21,16 +21,19 @@
 #       levels a pull is reviewed at; --check is the first): records, BEAST
 #       frames, long (type 0x33) frames, DF17/18 frames, how many of those are
 #       CRC-valid, and the distinct addresses among the valid ones; then the
-#       file's note (complete, or torn: ...). Then one totals line: files,
-#       DF17/18 valid/total, and the distinct addresses across the whole set
-#       (not a per-file sum). Counts only: no address is ever printed.
+#       file's note (complete, or torn: ...), and how many frames carry
+#       readsb's 978 marker (THE 978 MARKER, below). Then one totals line: files,
+#       DF17/18 valid/total, the distinct addresses across the whole set (not a
+#       per-file sum), and the 978-marked frames across it. Counts only: no
+#       address is ever printed.
 #       ⚠️ "addresses", not "ICAO addresses": the count is the AA field of
 #       every CRC-valid DF17/18 frame, and in a DF18 with CF≠0 (TIS-B, ADS-R,
 #       non-ICAO ADS-B) that field is not necessarily an ICAO address.
 #       Exits 1 if any file is unreadable, torn, not a pcap or of another
 #       linktype, holds no records at all, has any CRC-invalid DF17/18 frame or
-#       any malformed frame (under 7 bytes after the type, once unescaped), or
-#       has frames but no CRC-valid DF17/18 one; each failing file says which
+#       any malformed frame (under 7 bytes after the type, once unescaped),
+#       has any 978-marked frame, or has frames but no CRC-valid DF17/18 one;
+#       each failing file says which
 #       ("!! FAILS"), and the rest are still read.
 #       A complete file with records but no frames (events only, or readsb's
 #       all-zero keepalives only) is warned about, not failed: "!! no frames",
@@ -46,6 +49,18 @@
 #   reply. DF = data[0] >> 3. DF17 and DF18 carry the PI field with the parity
 #   not overlaid by an address, so a CRC-24 (generator 0xFFF409) over all 14
 #   bytes leaves residue 0 when the frame is intact. AA = data[1:4].
+#
+# THE 978 MARKER (PLAN "The proof that 978 stays out of beast/", layer 2)
+#   readsb, fed 978 traffic, re-encodes it as Mode S and sets the frame's
+#   6-byte counter to FF 00 4D 4C 41 55 in place of a time. This archive is
+#   1090 only, so one such frame of any type fails its file. The CRC cannot
+#   tell: a re-encoded frame's is good. ✅ Seen on a rig, 2026-12-23: 1,027
+#   frames from a scratch readsb fed 978 downlinks, every one so marked.
+#   readsb's other fixed counters are not 978 and are not counted: ...54
+#   (MLAT), ...60 (no-forward) and FF FF FF FF FF FF (✅ read in readsb.h at
+#   the commit setup/steps/10-decoder.sh pins, 2026-12-24).
+#   ⚠️ It finds only frames that came through readsb's 978 input: 978 data
+#   without the marker is not detected.
 #
 # The file format is described in bin/adsb-writer's header: classic pcap,
 # nanosecond stamps, linktype 147; a payload starting 0x1a is a BEAST frame,
@@ -85,6 +100,7 @@ ESC = 0x1A
 TICKS_PER_S = 12_000_000
 BEAST_LONG = 0x33
 MODES_LONG_BYTES = 14
+UAT_COUNTER = 0xFF004D4C4155  # readsb's MAGIC_UAT_TIMESTAMP: see THE 978 MARKER above
 CRC24_GENERATOR = 0xFFF409  # x^24 + x^23 + ... + x^10 + x^3 + 1; the x^24 term is implicit
 NAME_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:\.\d+)?\.beast\.pcap(?:(?:\.\d+)?\.torn)?$")
 
@@ -323,7 +339,7 @@ def decode(path):
     when the file passes; otherwise it says why not, one entry per reason.
     warning is None, or the no-frames line's text."""
     records, note = read_pcap(path)
-    st = {"records": len(records), "frames": 0, "long": 0, "df1718": 0, "valid": 0, "note": note}
+    st = {"records": len(records), "frames": 0, "long": 0, "df1718": 0, "valid": 0, "uat": 0, "note": note}
     addresses = set()
     kinds = {}
     keepalives = 0
@@ -340,6 +356,8 @@ def decode(path):
         typ, counter, sig, data = decode_frame(p)  # unescaped: 0x1a 0x1a is one byte
         if is_keepalive(typ, counter, sig, data):
             keepalives += 1  # not a frame received
+        if counter == UAT_COUNTER:  # before the type test: any frame type counts
+            st["uat"] += 1
         if typ != BEAST_LONG or not data:
             continue
         st["long"] += 1
@@ -375,13 +393,15 @@ def decode(path):
         reasons.append(f"{invalid} CRC-invalid DF17/18 frame(s)")
     if bad:
         reasons.append(f"{bad} malformed frame(s)")
+    if st["uat"]:
+        reasons.append(f"{st['uat']} 978 frame(s) in a 1090 file (readsb's 978 marker)")
     return st, addresses, reasons, warning
 
 
 def decode_files(paths, out=sys.stdout):
     """Prints a line per file and a totals line; returns the exit status."""
     every = set()
-    df1718 = valid = failed = warned = 0
+    df1718 = valid = uat = failed = warned = 0
     for path in paths:
         try:
             st, addresses, reasons, warning = decode(path)
@@ -392,9 +412,10 @@ def decode_files(paths, out=sys.stdout):
         every |= addresses
         df1718 += st["df1718"]
         valid += st["valid"]
+        uat += st["uat"]
         print(f"{path}: {st['records']} records, {st['frames']} BEAST frames, {st['long']} long, "
               f"DF17/18 {st['valid']}/{st['df1718']} CRC-valid, {len(addresses)} addresses; "
-              f"{st['note'] or 'complete'}", file=out)
+              f"{st['note'] or 'complete'}; {st['uat']} 978-marked", file=out)
         if reasons:
             failed += 1
             print(f"  !! FAILS: {'; '.join(reasons)}", file=out)
@@ -403,7 +424,7 @@ def decode_files(paths, out=sys.stdout):
             print(f"  !! no frames: {warning}", file=out)
     print(f"total: {len(paths)} file(s), {failed} failing, {warned} with no frames; "
           f"DF17/18 {valid}/{df1718} CRC-valid; "
-          f"{len(every)} distinct addresses across the set", file=out)
+          f"{len(every)} distinct addresses across the set; {uat} 978-marked", file=out)
     return 1 if failed else 0
 
 
@@ -418,7 +439,8 @@ def main(argv=None):
     per_file = ap.add_mutually_exclusive_group()
     per_file.add_argument("--check", nargs="+", metavar="FILE", help="check these files instead")
     per_file.add_argument("--decode", nargs="+", metavar="FILE",
-                          help="decode these files' DF17/18 frames instead; exits 1 if any fails")
+                          help="decode these files' DF17/18 frames instead, and count frames with "
+                               "readsb's 978 marker (none belongs here); exits 1 if any fails")
     a = ap.parse_args(argv)
     if (a.check or a.decode) and (a.dir or a.time):
         ap.error("--check and --decode take files only, not DIR TIME")

@@ -59,8 +59,16 @@ dongles:
   #    a zero: readsb can take those as a device index.
   adsb: "1090"
 
-  # 🏠 Second radio on a stationary rig is VDL2 (dumpvdl2) — RADIOS.md §4.
-  #    Null until the base rig is boring (BUILD.md §8 step 5).
+  # 🏠 The second radio on a stationary rig is 978 UAT (PLAN §2). With both
+  #    sticks in, each needs its own serial.
+  # The 978 UAT stick's serial (setup/steps/12-uat-decoder.sh), in quotes.
+  #    Usable: 1 to 32 letters, digits, - and _, starting with a letter or
+  #    digit. ⛔ Not the serial above, nor one that starts or ends with it:
+  #    readsb would match it too. null: no 978, and nothing for it is
+  #    installed. An edit takes effect when the steps next run.
+  uat: null
+
+  # VDL2 (dumpvdl2) — RADIOS.md §4. ⚠️ Planned: no step reads this key.
   vhf: null
 
 archive:
@@ -68,8 +76,9 @@ archive:
   # ⚠️ Planned: no code reads `enabled` yet, so setting it changes nothing.
   enabled: false
   # The archive lives at /var/lib/adsb-receiver/archive, a fixed interface path
-  # (PLAN §9i), not a key. What backs that path on this rig, its boot SSD or a
-  # separate mount, is not decided (PLAN §9m).
+  # (PLAN §9i), not a key. What backs that path on this rig is a partition of
+  # its own on the boot NVMe drive, so a full archive cannot fill the root
+  # filesystem (A5 of #33, PLAN §9h; `label`, below).
   # ⛔ Not a bespoke format — BUILD.md §9. ⚠️ Planned: no code reads `format`
   #    yet; the archive writer (bin/adsb-writer) writes BEAST and nothing else.
   format: beast

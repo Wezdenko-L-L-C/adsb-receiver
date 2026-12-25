@@ -324,6 +324,61 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(status, 0, text)
         self.assertIn("DF17/18 1/1 CRC-valid, 1 addresses", text)
 
+    # readsb's 978 marker, written out here rather than taken from the tool.
+    UAT = 0xFF004D4C4155
+
+    def test_decode_clean_file_reads_no_978(self):
+        status, text = self.decode_file([beast(0x33, 1000, 40, df17(0x4840D6))])
+        self.assertEqual(status, 0, text)
+        self.assertIn("1 addresses; complete; 0 978-marked\n", text)
+        self.assertIn("1 distinct addresses across the set; 0 978-marked\n", text)
+
+    def test_decode_978_marked_df18_fails(self):
+        uat = df17(0xA1B2C3, first=0x90)
+        self.assertEqual(uat[0] >> 3, 18)
+        status, text = self.decode_file([beast(0x33, 1000, 40, df17(0x4840D6))] + [beast(0x33, self.UAT, 40, uat)] * 2)
+        self.assertEqual(status, 1)
+        self.assertIn("DF17/18 3/3 CRC-valid", text)  # the CRC alone would pass it
+        self.assertIn("; complete; 2 978-marked\n", text)
+        self.assertIn("!! FAILS: 2 978 frame(s) in a 1090 file", text)
+        self.assertIn("across the set; 2 978-marked\n", text)
+
+    def test_decode_978_marked_short_frames_fail(self):
+        good = beast(0x33, 1000, 40, df17(0x4840D6))
+        for typ, data in ((0x31, b"\x12\x34"), (0x31, b"\x00\x00"), (0x32, SHORT)):
+            with self.subTest(typ=typ, data=data):
+                for p in self.paths():
+                    os.remove(p)
+                status, text = self.decode_file([good, beast(typ, self.UAT, 0, data)])
+                self.assertEqual(status, 1)
+                self.assertIn("!! FAILS: 1 978 frame(s) in a 1090 file", text)
+
+    def test_decode_readsbs_other_fixed_counters_are_not_978(self):
+        # MLAT, no-forward, and the any-timestamp value.
+        others = (0xFF004D4C4154, 0xFF004D4C4160, 0xFFFFFFFFFFFF)
+        status, text = self.decode_file([beast(0x33, c, 40, df17(0x4840D6)) for c in others])
+        self.assertEqual(status, 0, text)
+        self.assertIn("; complete; 0 978-marked\n", text)
+
+    def test_decode_978_marker_is_compared_unescaped(self):
+        # The marker holds no 0x1a itself; the signal byte right after it can.
+        marked = beast(0x33, self.UAT, 0x1A, df17(0x1A2B1A))
+        self.assertIn(bytes.fromhex("FF004D4C41551A1A"), marked)
+        status, text = self.decode_file([marked])
+        self.assertEqual(status, 1)
+        self.assertIn("DF17/18 1/1 CRC-valid", text)
+        self.assertIn("!! FAILS: 1 978 frame(s) in a 1090 file", text)
+        # The marker's bytes elsewhere in the frame, or a counter one escaped
+        # byte away from it, are not the marker.
+        for p in self.paths():
+            os.remove(p)
+        inside = df17(0x4840D6, me=bytes.fromhex("FF004D4C41551A"))
+        near = beast(0x33, 0xFF001A4C4155, 40, df17(0x4840D6))
+        self.assertIn(bytes.fromhex("FF001A1A4C4155"), near)
+        status, text = self.decode_file([beast(0x33, 1000, 40, inside), near])
+        self.assertEqual(status, 0, text)
+        self.assertIn("; complete; 0 978-marked\n", text)
+
     def test_decode_and_check_exclude_each_other_and_dir_time(self):
         import contextlib
         for argv in (["--decode", "a", "--check", "b"], ["d", "2026-10-04T12:00:00Z", "--decode", "a"]):
@@ -332,9 +387,10 @@ class ExtractTest(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2, argv)
 
 
-def df17(aa, me=bytes.fromhex("202CC371C32CE0")):
-    """A DF17 (CA 5) from this address, its parity computed: 14 bytes."""
-    head = bytes([0x8D]) + aa.to_bytes(3, "big") + me
+def df17(aa, me=bytes.fromhex("202CC371C32CE0"), first=0x8D):
+    """A DF17 (CA 5) from this address, its parity computed: 14 bytes. first
+    is the DF and CA/CF byte: 0x90 makes it a DF18 (CF 0)."""
+    head = bytes([first]) + aa.to_bytes(3, "big") + me
     return head + extract.crc24(head).to_bytes(3, "big")
 
 

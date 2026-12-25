@@ -146,7 +146,9 @@ EOF
 # machine_id: the journal's directory name under /var/log/journal.
 machine_id() {
   local id
-  id=$(</etc/machine-id) || die "cannot read /etc/machine-id"
+  # cat, not $(<file): on bash 5.2 a $(<file) that cannot open its file ends the
+  # script under set -e before the || runs, so the message below was lost.
+  id=$(cat /etc/machine-id) || die "cannot read /etc/machine-id"
   [[ $id =~ ^[0-9a-f]{32}$ ]] || die "/etc/machine-id is '$id', not a machine id"
   printf '%s\n' "$id"
 }

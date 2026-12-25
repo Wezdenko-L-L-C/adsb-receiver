@@ -99,10 +99,8 @@ READSB_RECIPE="${READSB_MAKE_ARGS[*]}"
 READSB_SRC=/usr/local/src/readsb
 TAR1090_SRC=/usr/local/src/tar1090
 READSB_BIN=/usr/bin/readsb
-# Runtime state lives under /var/lib/adsb-receiver/ (PLAN §9d).
-STATE_DIR=/var/lib/adsb-receiver
-READSB_STAMP=$STATE_DIR/readsb.stamp
-TAR1090_STAMP=$STATE_DIR/tar1090.stamp
+READSB_STAMP=$ADSB_STATE_DIR/readsb.stamp
+TAR1090_STAMP=$ADSB_STATE_DIR/tar1090.stamp
 # /etc/systemd/system outranks /usr/lib/systemd/system, so this copy is the one
 # systemd loads, and readsb-install's copy under /usr/lib is left untouched
 # rather than edited or deleted by a step that did not put it there.
@@ -111,8 +109,6 @@ UNIT_FILE=/etc/systemd/system/readsb.service
 #    undo creation inside an existing step (PLAN §9f).
 DROPIN=/etc/systemd/system/readsb.service.d/adsb-receiver.conf
 DEFAULTS=/etc/default/readsb
-# Every USB device, in sysfs (sdr_on_usb, scan_sticks).
-USB_DEVICES=/sys/bus/usb/devices
 # readsb's --device value: set by choose_readsb_device, rendered by render_readsb.
 READSB_DEVICE=
 JSON_DIR=/run/readsb
@@ -208,39 +204,6 @@ apt_ensure() {
   run env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
 }
 
-ensure_state_dir() {
-  guard_path "$STATE_DIR"
-  [[ -d $STATE_DIR ]] || run install -d -m 0755 -o root -g root "$STATE_DIR"
-}
-
-# git_at_pin <repo-url> <sha> <dir>: a checkout of exactly <sha>, detached, with
-# no stray files. Fetches the one commit, never a branch.
-git_at_pin() {
-  local url=$1 sha=$2 dir=$3 head
-  guard_path "$dir"
-  if [[ ! -d $dir/.git ]]; then
-    run mkdir -p "$dir"
-    run git -C "$dir" init -q
-    run git -C "$dir" remote add origin "$url"
-  fi
-  run git -C "$dir" remote set-url origin "$url"
-  run git -C "$dir" fetch -q --depth 1 origin "$sha"
-  run git -C "$dir" checkout -q --detach "$sha"
-  run git -C "$dir" clean -q -fdx
-  head=$(git -C "$dir" rev-parse HEAD)
-  [[ $head == "$sha" ]] || die "$dir is at $head after the checkout, not the pin $sha"
-  log "$dir is at the pin $sha"
-}
-
-# stamp_field <file> <key>: the rest of the "key value..." line; empty if absent.
-stamp_field() {
-  awk -v k="$2" '$1 == k { sub(/^[^ ]+ /, ""); print; exit }' "$1" 2>/dev/null || true
-}
-
-sha256_of() {
-  sha256sum "$1" 2>/dev/null | awk '{ print $1 }'
-}
-
 # --- readsb --------------------------------------------------------------------
 
 refuse_apt_readsb() {
@@ -317,86 +280,6 @@ ensure_readsb_user() {
 }
 
 # --- which stick (dongles.adsb) ----------------------------------------------------
-
-# printable <text>: a stick's serial made safe to print. Anyone can program an
-# EEPROM, so the text is untrusted: anything outside a serial's plain
-# characters prints as "?", and an empty serial as "(none)".
-printable() {
-  local LC_ALL=C
-  local s=${1:0:40}
-  s=${s//[^A-Za-z0-9._-]/?}
-  printf '%s\n' "${s:-(none)}"
-}
-
-# scan_sticks: every RTL2832U on USB, from sysfs, opening none. Sets
-# STICK_DEVS and STICK_SERIALS, index for index; a stick with no serial string
-# has no `serial` file, and gets "".
-STICK_DEVS=()
-STICK_SERIALS=()
-scan_sticks() {
-  local d s _
-  STICK_DEVS=()
-  STICK_SERIALS=()
-  while read -r d _; do
-    # cat, not $(<file): on bash 5.2 a $(<file) that cannot open its file
-    # ends the script under set -e, whatever || follows.
-    s=$(cat "$USB_DEVICES/$d/serial" 2>/dev/null) || s=
-    STICK_DEVS+=("$d")
-    STICK_SERIALS+=("$s")
-  done < <(sdr_on_usb)
-}
-
-# sticks_text: what scan_sticks found, as one printable line.
-sticks_text() {
-  local i out=''
-  for i in "${!STICK_DEVS[@]}"; do
-    out+="${out:+, }${STICK_DEVS[i]} serial $(printable "${STICK_SERIALS[i]}")"
-  done
-  printf '%s\n' "${out:-(none)}"
-}
-
-# count_serial <serial>: how many of the sticks scan_sticks found carry it.
-count_serial() {
-  local s n=0
-  for s in "${STICK_SERIALS[@]}"; do
-    if [[ $s == "$1" ]]; then n=$((n + 1)); fi
-  done
-  printf '%s\n' "$n"
-}
-
-# read_dongles adsb: print dongles.adsb. Exits 3 when it is null or absent, 4
-# when it is a list or a mapping.
-# read_dongles owner <serial>: print the dongles key, other than adsb, whose
-# value is this serial; nothing if none is. It reads whatever keys are there,
-# so a radio added to station.yml later is covered.
-# ⚠️ BaseLoader, not station_get's safe_load: it keeps a scalar as the text
-#    written, where safe_load makes an unquoted 00000001 1 and 00001000 512.
-#    So null is known by its spellings, and a quoted "null" is null too.
-read_dongles() {
-  local f
-  f=$(station_file) || die "no station.yml: copy a config/station.*.example.yml to config/station.yml"
-  python3 - "$f" "$@" <<'PY'
-import sys, yaml
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-with open(sys.argv[1], "rb") as fh:
-    node = yaml.load(fh, Loader=yaml.BaseLoader)
-dongles = node.get("dongles") if isinstance(node, dict) else None
-if not isinstance(dongles, dict):
-    dongles = {}
-dongles = {k: v for k, v in dongles.items() if v not in ("", "null", "Null", "NULL", "~")}
-if sys.argv[2] == "adsb":
-    if "adsb" not in dongles:
-        sys.exit(3)
-    if not isinstance(dongles["adsb"], str):
-        sys.exit(4)
-    print(dongles["adsb"])
-else:
-    for key, value in dongles.items():
-        if key != "adsb" and value == sys.argv[3]:
-            print(key)
-            break
-PY
-}
 
 # read_adsb_serial: set ADSB_SERIAL from station.yml's dongles.adsb, "" when it
 # is null, absent or unusable. An unusable value warns and is kept, printable,
@@ -668,24 +551,6 @@ JSON_OPTIONS="--json-location-accuracy 2"
 EOF
 }
 
-# enable_links: the enablement symlinks for readsb.service, one per line.
-enable_links() {
-  local l
-  for l in /etc/systemd/system/*.wants/readsb.service; do
-    [[ -L $l ]] && printf '%s -> %s\n' "$l" "$(readlink "$l")"
-  done
-  return 0
-}
-
-# enabled_at_etc: readsb is enabled, and every enablement symlink points at
-# UNIT_FILE (readsb-install's points at its /usr/lib copy).
-enabled_at_etc() {
-  local links
-  links=$(enable_links)
-  [[ -n $links ]] || return 1
-  ! grep -qv -- "-> $UNIT_FILE\$" <<<"$links"
-}
-
 # readsb_start_journal <invocation-id>: the journal of that one start of readsb,
 # or journalctl's exit code. The lines carry the stick's EEPROM strings, which
 # are untrusted: no control character gets through.
@@ -785,8 +650,8 @@ install_readsb_service() {
       reason="systemd had readsb loaded from '${frag:-nothing}', not $UNIT_FILE"
     fi
   fi
-  if ! enabled_at_etc; then
-    log "enablement symlinks before (raw): $(enable_links | tr '\n' ' ')"
+  if ! enabled_at_etc "$UNIT_FILE"; then
+    log "enablement symlinks before (raw): $(enable_links readsb.service | tr '\n' ' ')"
     # reenable: disable, then enable, so the symlink points at UNIT_FILE. It
     # starts and stops nothing.
     unit reenable readsb
@@ -1010,23 +875,6 @@ gpsd_banner() {
   exec {fd}>&-
 }
 
-# An RTL2832U on USB: Realtek 0bda, product 2838 or 2832. Read from sysfs, so no
-# lsusb is needed. Prints the matches.
-sdr_on_usb() {
-  local d v p
-  for d in "$USB_DEVICES"/*; do
-    [[ -f $d/idVendor && -f $d/idProduct ]] || continue
-    # A device that vanishes between the -f test and the read is skipped, as in
-    # 00-drivers, and cat's message is kept off the output. (An
-    # empty v or p would fail the vendor test anyway; this makes the skip explicit.)
-    v=$(cat "$d/idVendor" 2>/dev/null) || continue
-    p=$(cat "$d/idProduct" 2>/dev/null) || continue
-    if [[ $v == 0bda && ( $p == 2838 || $p == 2832 ) ]]; then
-      printf '%s %s:%s\n' "$(basename "$d")" "$v" "$p"
-    fi
-  done
-}
-
 # without_position: stdin to stdout, minus any line that could carry the
 # receiver position. ⛔ The position is never printed (PLAN §5, "The one
 # position source, and the surface rule"). readsb at the pin writes it to its
@@ -1243,10 +1091,10 @@ verify() {
   local frag links reason inv0
   inv0=$(systemctl show -p InvocationID --value readsb 2>/dev/null) || inv0=
   frag=$(systemctl show -p FragmentPath --value readsb 2>&1) || true
-  links=$(enable_links)
+  links=$(enable_links readsb.service)
   log "readsb.service: FragmentPath=$frag; enablement symlinks (raw): ${links:-(none)}"
   [[ $frag == "$UNIT_FILE" ]] || die "systemd loads readsb from '$frag', not $UNIT_FILE; run this step without --verify"
-  enabled_at_etc || die "readsb is not enabled through $UNIT_FILE; run this step without --verify"
+  enabled_at_etc "$UNIT_FILE" || die "readsb is not enabled through $UNIT_FILE; run this step without --verify"
 
   # The restart backoff is the one systemd has loaded: the drop-in is in
   # DropInPaths, and the values in force are the drop-in's, which also catches

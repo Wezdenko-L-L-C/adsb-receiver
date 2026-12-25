@@ -11,17 +11,19 @@ does not need the GPS at all.
 ## 1. Which Pi
 
 **A Pi 4 is comfortable; a Pi 3 or Zero 2 W will do.** ADS-B decoding is not demanding — an RTL-SDR
-at 2.4 MSPS costs roughly half of one core on a Pi 4.
+at 2.4 MSPS costs roughly half of one core on a Pi 4. The 🎒 portable here is a Pi 4; the 🏠 home
+stationary is a **Pi 5** that boots from an NVMe drive ([§3c](#3c--stationary-additions)).
 
 If you are building both rigs, the natural split is **more RAM → stationary**: it runs `tar1090`,
-an SSD-backed archive, a feeder client and an ACARS decoder together. The portable rig runs a
+an NVMe-backed archive, a feeder client and a second radio's decoder together. The portable rig runs a
 decoder, ~~an uploader~~ *an archive writer (corrected 2026-10-10: `bin/adsb-writer` records on the
 🎒 portable, and no uploader is written)* and
 (optionally) `rtl_airband`, which is comfortable in 1 GB.
 
 ⚠️ **Power is the real constraint, not RAM.** A Pi 4 pulls ~3–5 W idle and more with an SDR
 attached, and it is fussy about undervoltage — a weak supply causes decode dropouts **that look
-exactly like antenna problems**. Budget a source that genuinely holds **5 V / 3 A**. If the rig
+exactly like antenna problems**. Budget a source that genuinely holds **5 V / 3 A** for a Pi 4; a
+Pi 5 takes its own official supply ([§3c](#3c--stationary-additions)). If the rig
 becomes something you carry regularly, a Pi Zero 2 W does the same job on a fraction of the power.
 
 ---
@@ -85,11 +87,11 @@ Buy the shared core once per rig, then only the additions for the rig you are bu
 
 | # | Part | Notes |
 |---|---|---|
-| 1 | **Raspberry Pi 4** (3 or Zero 2 W also fine) | See [§1](#1-which-pi) |
-| 2 | **microSD, 32 GB, A2 / high-endurance** | Cheap cards are the usual cause of "it stopped working" |
+| 1 | 🎒 **Raspberry Pi 4** (3 or Zero 2 W also fine); 🏠 **Raspberry Pi 5** | See [§1](#1-which-pi) |
+| 2 | **microSD, 32 GB, A2 / high-endurance** | Cheap cards are the usual cause of "it stopped working". 🏠 The Pi 5 boots from its NVMe drive instead (part 8 in [§3c](#3c--stationary-additions)) |
 | 3 | **1090 MHz SDR** — FlightAware Pro Stick Plus~~, or RTL-SDR Blog **V4**~~ | ⭐ Best is a stick with a **built-in 1090 filter + LNA**. The V4's triple-tuned front end notches broadcast FM and DAB, which is most of what swamps a generic dongle near a city — but it carries **no 1090 SAW filter**, so a **1090 bandpass** inline is still the ADS-B upgrade. ⛔ A broadcast-AM reject high-pass is *not* that filter: it cuts below ~2 MHz and does nothing at 1090. ⛔ **A V4 needs current drivers — [§4](#4-drivers-first)**. *Added 2026-10-10: ⚠️ counterfeit V4s are sold, Amazon included; the stick first used here was an R820T2 board in a printed V4 case. Its EEPROM strings read the same as a genuine V3's, so the tuner name is the only tell: the hand check in [§8](#8-build-order) step 0. Buy from RTL-SDR Blog or a seller listed on rtl-sdr.com.* *Corrected 2026-10-10: struck ", or RTL-SDR Blog V4" from the part. A genuine V4 was not available to the builders, and RTL-SDR Blog has posted an end-of-line notice for it (<https://www.rtl-sdr.com/rtl-sdr-blog-v4-end-of-line/>). The 🎒 portable runs on a genuine RTL-SDR Blog V3, an R820T2 stick, on the packaged driver. The V4 notes in this row stay, for a V4 already in hand, and so does the counterfeit warning: counterfeit V4s are still sold.* |
 | 4 | **Coax + the right adapter** | ⚠️ Check connectors before ordering — FlightAware antennas are **N-female**, the sticks are **SMA-female**. You want an N-male → SMA-male cable, not a stack of adapters |
-| 5 | **Heatsink case, with a fan** | A Pi 4 throttles under sustained load, and [RADIOS.md](RADIOS.md) gives it real work |
+| 5 | **Heatsink case, with a fan** | A Pi 4 throttles under sustained load, and [RADIOS.md](RADIOS.md) gives it real work. 🏠 The Pi 5's case is with part 8 in [§3c](#3c--stationary-additions) |
 
 ### 3b. 🎒 Portable additions
 
@@ -111,15 +113,17 @@ strict rule in [§8](#8-build-order); a drive it refuses is formatted by hand.*
 |---|---|---|
 | 6 | **FlightAware 26" antenna + mast/mount** | ⭐ **Height beats everything else you can buy.** Outdoors and high is worth more than any filter or LNA |
 | 7 | **Outdoor-rated coax, as short as the run allows** | ⚠️ Loss at 1090 MHz is brutal — LMR-400 over RG-58 for anything past a few meters, and put the LNA at the *antenna* end (the dongle's bias tee can power it) |
-| 8 | **USB SSD** | For the archive. ⛔ Do not run a continuous archive onto the SD card |
-| 9 | **Wall power supply — the official 5 V 3 A one** | Not a phone charger. Undervoltage is the same failure as in the field, just permanent |
-| 10 | ⛔ **Not** a GPS, and **not** an RTC | [§2](#2-two-rigs-not-one) — it has a network and a position that never moves |
+| 8 | **NVMe drive, in a Pi 5 case that holds one** — here a SunFounder Pironman 5 | The rig boots from it, and the archive is a separate ext4 partition on it, labeled `adsb-archive`, made by hand when the drive is imaged: no step makes or formats it. Step 30 also takes a partition on another NVMe drive, or a USB drive on a USB 2 link. ⛔ Do not run a continuous archive onto the SD card. ℹ️ The case maker's fan and display software is not installed here; the larger case fans turn without it, and 25–29 °C was seen |
+| 9 | **Wall power supply — the official one for your Pi** | The Pi 5's own supply for a Pi 5; the 5 V 3 A one is a Pi 4's. Not a phone charger. Undervoltage is the same failure as in the field, just permanent |
+| 10 | ⛔ **Not** a GPS, and **not** an RTC | [§2](#2-two-rigs-not-one) — it has a network and a position that never moves; its clock is NTP only (`20-stationary-clock`). 📋 A GPS board for it is planned, not built |
 
 *Added 2026-10-10, from the remote-site design's
 recovery layers: **a smart plug**, controlled from your phone through the vendor's cloud and
-⛔ deliberately not through Tailscale, so it still works when Tailscale is what broke; and, to boot
+⛔ deliberately not through Tailscale, so it still works when Tailscale is what broke; ~~and, to boot
 from the USB SSD with no SD card, **a powered hub or a low-draw SSD enclosure**. ℹ️ The stationary
-hardware itself is not settled yet.*
+hardware itself is not settled yet.~~*
+*Corrected 2026-12-23: the home stationary is built, a Pi 5 that boots from the NVMe drive in part
+8, so there is no USB SSD to power.*
 
 ### 3d. 📻 The second radio — either rig
 
@@ -129,17 +133,26 @@ destabilizes a working receiver. Ordering it early does not make that step arriv
 puts a dongle in a drawer.
 
 ➡️ *Which* radio goes on *which* rig, and why, is [RADIOS.md](RADIOS.md). This is only the list.
-🎒 Portable is 1090 + airband; 🏠 stationary is 1090 + VDL2. ~~⛔ Neither rig runs three dongles.~~
+🎒 Portable is 1090 + airband; 🏠 stationary is 1090 + ~~VDL2~~ 978 MHz UAT. ~~⛔ Neither rig runs three dongles.~~
 *Corrected 2026-10-10: the second radio is a slot, populated per site and possibly more than once,
 not one purchase. A stationary site may run
 several; the real limit is CPU, about three radios on a Pi 4,
 and each slot goes on only once the one before it is boring.*
+*Corrected 2026-12-23: on the 🏠 home stationary, 978 MHz UAT comes first and VDL2 stays a later
+option. 978 was heard there in a hand test that day, with a FlightAware orange stick, a 978 antenna,
+a 978 MHz filter and a powered hub. `setup/steps/12-uat-decoder.sh`
+installs it where `station.yml` sets `dongles.uat` (2026-12-25: built, not yet run on a rig). That rig is a Pi 5, and the
+three-radio figure above is a Pi 4's.*
+
+⚠️ **With two sticks in, give each its own EEPROM serial**
+([RADIOS.md §5](RADIOS.md#5-what-a-second-dongle-does-to-the-pi) rule 2). `10-decoder` opens the 1090
+stick by the serial in `station.yml`'s `dongles.adsb`, and stops if none, or more than one, has it.
 
 | # | Part | Notes |
 |---|---|---|
-| 11 | **A second RTL-SDR** | 🎒 airband, 🏠 VDL2. ⭐ If you own a filtered stick **and** a V4, the filtered stick stays on 1090 and the V4 does the VHF work — a general-purpose dongle is a good VHF radio and a middling 1090 one ([RADIOS.md §1](RADIOS.md#1-each-radio-is-its-own-dongle)) |
-| 12 | **A VHF antenna** — 🎒 RTL-SDR Blog dipole kit, 🏠 discone (e.g. Diamond D130J) | ⛔ Your 1090 collinear is **deaf** at 118 MHz; it is cut for 1090 and nothing else. The dipole kit is half-wave at 120 MHz with each leg at ~60 cm, and you may already own one. A discone feeds airband **and** VDL2 off one antenna ([RADIOS.md §2](RADIOS.md#2-your-1090-antenna-will-not-hear-any-of-this)) |
-| 13 | **FM band-stop / notch filter** (~$12) | ⚠️ **Not** the broadcast-AM high-pass, which cuts below ~2 MHz and is irrelevant here. The front-end killer near an airport is **FM broadcast at 88–108 MHz**, immediately adjacent to airband |
+| 11 | **A second RTL-SDR** | 🎒 airband, 🏠 978 MHz UAT (VDL2 later). ⭐ If you own a filtered stick **and** a V4, the filtered stick stays on 1090 and the V4 does the VHF work — a general-purpose dongle is a good VHF radio and a middling 1090 one ([RADIOS.md §1](RADIOS.md#1-each-radio-is-its-own-dongle)) |
+| 12 | **A VHF antenna** — 🎒 RTL-SDR Blog dipole kit, 🏠 discone (e.g. Diamond D130J) | ⛔ Your 1090 collinear is **deaf** at 118 MHz; it is cut for 1090 and nothing else. The dipole kit is half-wave at 120 MHz with each leg at ~60 cm, and you may already own one. A discone feeds airband **and** VDL2 off one antenna ([RADIOS.md §2](RADIOS.md#2-your-1090-antenna-will-not-hear-any-of-this)). 🏠 For VDL2, not 978 UAT: the 978 hand test used a 978 antenna |
+| 13 | **FM band-stop / notch filter** (~$12) | For the VHF radios; the 978 hand test used a 978 MHz filter. ⚠️ **Not** the broadcast-AM high-pass, which cuts below ~2 MHz and is irrelevant here. The front-end killer near an airport is **FM broadcast at 88–108 MHz**, immediately adjacent to airband |
 | 14 | **Powered USB hub** | ⛔ **Required on the 🎒 portable rig.** Each dongle draws ~300 mA and a Pi 4's entire USB budget is ~1.2 A — two dongles *plus* the GPS puck is over it. The symptom is undervoltage, which [§1](#1-which-pi) warns looks exactly like an antenna problem. ℹ️ The 🏠 stationary rig has wall power behind it and no puck, so it has slack — but this is still the first thing to try if a second dongle destabilizes it |
 
 ⚠️ **Short USB extension leads, on both rigs.** Stacked directly, dongles heat each other and
@@ -503,16 +516,18 @@ screen. ⛔ Nothing in the software should assume it reaches the internet.
   readsb  (or dump1090-fa)   → decodes 1090 MHz
   chrony (plain NTP)         → ⛔ no gpsd, no RTC. Position is a constant in config
   tar1090                    → local web map; it also earns its keep aiming the mast
-  dumpvdl2                   → ACARS/VDL2 on a second dongle (RADIOS.md)
+  dump978-fa (step 12)       → 978 MHz on a second dongle, only if dongles.uat is set (§3d)
+  dumpvdl2 (later option)    → ACARS/VDL2 on a dongle of its own (RADIOS.md)
   feeder client              → whatever aggregators you feed (§9)
-  archive writer (to write)  → BEAST to the SSD, retention enforced in the writer (§9)
+  archive writer (to write)  → BEAST to the archive drive, retention enforced in the writer (§9)
   extractor (to write)       → pulls a time window back out of the archive (§9)
 ```
 
 *Corrected 2026-10-10: the writer and the extractor are written. `bin/adsb-writer` is installed by
-`setup/steps/40-archive-writer.sh`, which is 🎒 portable-only until the 🏠 stationary's archive SSD
+`setup/steps/40-archive-writer.sh`, ~~which is 🎒 portable-only until the 🏠 stationary's archive SSD
 question is decided, so nothing
-installs it on this rig yet. `tools/adsb-extract` runs on a workstation, on pulled files.*
+installs it on this rig yet~~. `tools/adsb-extract` runs on a workstation, on pulled files.*
+*Corrected 2026-12-23: step 40 has run on both rigs since 2026-11-22 ([§8](#8-build-order)).*
 
 📋 **~~The uploader, the archive writer and the extractor do not exist here yet.~~** *Corrected
 2026-10-10: the uploader does not exist here yet; the archive writer and the extractor do (above).*
@@ -644,13 +659,17 @@ on the other rig `update.sh` skips it.*
 - `10-decoder`: `readsb`, built from source at a pinned commit with RTL-SDR support, against the
   packaged `librtlsdr` 2.0.2, and never installed from apt; and `tar1090`, installed by its own
   installer from a pinned commit. ⚠️ Its aircraft database, `tar1090-db`, is not pinned. Step 1.
+- `12-uat-decoder`: 978 UAT on the map, on a rig whose `station.yml` gives the 978 stick's serial in
+  `dongles.uat`: `dump978-fa` and `skyaware978`, built from source at a pinned commit, and `tar1090`'s
+  two 978 keys. With the key null or absent it installs nothing. *Added 2026-12-25; not yet run on a
+  rig.*
 - `15-stationary-position` 🏠: `bin/adsb-position`, a socket-activated responder that serves
   `station.yml`'s position to readsb on `127.0.0.1:2947` in gpsd's protocol. *Added 2026-11-22;
   step 4b below.*
 - `20-portable-clock` 🎒: `gpsd`, `chrony`, the RTC and `bin/clock-preflight`. Step 2.
 - `20-stationary-clock` 🏠: `chrony` on NTP only, `bin/clock-preflight`, and on Wi-Fi the burst
   timer. *Added 2026-11-22.*
-- `30-archive-drive`: mounts the archive drive and installs `bin/archive-preflight`; after the
+- `30-archive-drive`: mounts the archive drive (a USB drive, or an NVMe partition) and installs `bin/archive-preflight`; after the
   clock step and before the writer. It never formats. *Both rigs since 2026-11-22 (was 🎒).*
 - `40-archive-writer`: `bin/adsb-writer` and its unit. *Both rigs since 2026-11-22 (was 🎒).*
 - `45-uploader` 🏠: `bin/adsb-uploader` and its 10-minute timer, which copy closed files to the
@@ -744,6 +763,11 @@ and no script can pass them for you:
    **4b. 🏠 The uploader's credential, and a stand-in stationary's first build.** *Added
    2026-11-22.* ⏱️ **Your hands-on time: about 45–55 minutes once**, verification included; then
    none per upload. Unattended waiting (the build) is not counted.
+   *Added 2026-12-23: B and C describe the stand-in, a Pi 4 on Wi-Fi with a USB archive drive. The
+   🏠 home stationary is now a Pi 5 on Ethernet that boots from NVMe, its archive a partition labeled
+   `adsb-archive` on the same drive ([§3c](#3c--stationary-additions)). There, make that partition
+   when you image the drive (this file has no procedure for it), plug in no USB drive, and leave out
+   `--set archive.min_free_gb=4`.*
 
    | Part | Your time |
    | --- | --- |
@@ -786,8 +810,8 @@ and no script can pass them for you:
    Then the one command, with `--role stationary`, the surveyed position, a USB drive plugged in
    (the bootstrap formats it when it is the only empty one, as on the portable), and the uploader:
 
-   ⚠️ **Plug the archive drive into a black USB 2 port on the Pi 4**, not a blue USB 3 one. Step 30's
-   verify demands a 480 Mb/s USB 2 link on both rigs and fails on a USB 3 port. The radio stick can
+   ⚠️ **Plug a USB archive drive into a black USB 2 port on the Pi 4**, not a blue USB 3 one. Step 30's
+   verify demands a 480 Mb/s USB 2 link of a USB drive, on both rigs, and fails on a USB 3 port. The radio stick can
    go in the other black USB 2 port or a blue one.
 
    ```

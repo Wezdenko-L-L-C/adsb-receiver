@@ -8,8 +8,9 @@
 # The step itself is not run: it needs root, apt, a readsb build and a stick. The test takes the
 # functions below, as written, out of the step (each extraction is asserted, so a renamed function
 # fails here rather than testing nothing) and runs them under setup/lib.sh, with set -euo pipefail
-# as the step has it. USB_DEVICES and DEFAULTS, the step's own path variables, point at a fake
-# sysfs tree and a scratch file; ADSB_ETC, lib.sh's, at a scratch station.yml. systemctl and
+# as the step has it; the stick helpers they call (scan_sticks, read_dongles and so on) are
+# lib.sh's own. DEFAULTS, the step's own path variable, points at a scratch file; USB_DEVICES and
+# ADSB_ETC, lib.sh's, at a fake sysfs tree and a scratch station.yml. systemctl and
 # journalctl are stubs that print fixtures. Needs bash and python3-yaml.
 
 import os
@@ -21,10 +22,9 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STEP = ROOT / "setup/steps/10-decoder.sh"
-FUNCS = ("printable", "scan_sticks", "sticks_text", "count_serial", "read_dongles",
-         "read_adsb_serial", "installed_device", "choose_readsb_device", "render_readsb",
+FUNCS = ("read_adsb_serial", "installed_device", "choose_readsb_device", "render_readsb",
          "readsb_start_journal", "opened_line", "opened_serial", "readsb_restart_reason",
-         "install_step", "sdr_on_usb", "without_position", "die_not_streaming",
+         "install_step", "without_position", "die_not_streaming",
          "check_selection", "check_opened_serial", "check_tuner")
 OPEN = "rtlsdr: using device #{}: Generic RTL2832U (Realtek, RTL2832U, SN {})\n"
 TUNER = "Found Rafael Micro R820T tuner\n"

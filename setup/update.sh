@@ -93,7 +93,9 @@
 # after; a change (07:42 Q3) is recorded as security.boot_image_changed and as a reason in the
 # reboot flag, which the login banner shows. ⛔ It never reboots. ➡️ The stop (20:48 Q3, a hold
 # that makes rigs skip security fixes) is to be a check at the top of security_phase; not built.
-# ⚠️ Not run on a Pi: the pins' effect on unattended-upgrade's candidates is inferred.
+# Run on a Pi on 2026-11-22 (the stand-in stationary): it installed a first backlog of Debian
+# security packages (PLAN §9i's note of that date). ⚠️ That note names no package from the Raspberry
+# Pi archive, so the pins' effect on unattended-upgrade's candidates is still inferred here.
 #
 # ⛔ It never reboots (PLAN §9l); steps record a needed reboot in /run/adsb-receiver/reboot-required,
 #    and setup/bootstrap.sh is the one thing that may act on it, once, on a first build.
