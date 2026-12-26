@@ -25,6 +25,8 @@
 #
 # Network: only for a missing package, or a stale stamp (a git fetch of the pin).
 #
+# Which stick is 978's, or why there is none, is lib.sh's choose_uat: 42-uat-writer asks it too.
+#
 # ⚠️ A rollback by update.sh does not undo what this step made (PLAN §9f): the units, the udev rule
 #    and tar1090's two lines stay, and status.json's leftovers_possible names the step.
 #
@@ -61,7 +63,6 @@ UAT_JSON_DIR=/run/skyaware978
 RECONNECT_S=30
 # After the rtl-sdr package's own rules, which set the node's group and mode.
 UDEV_RULE=/etc/udev/rules.d/90-adsb-uat-owner.rules
-USB_NODES=/dev/bus/usb
 TAR1090_DEFAULT=/etc/default/tar1090
 TAR1090_RUN=/run/tar1090
 TAR1090_URL_978=FILE://$UAT_JSON_DIR/aircraft.json
@@ -99,6 +100,22 @@ install_if_changed() {
   log "$dst changed; installed by rename"
 }
 
+# past_mtime <file>: a file dated ahead of the clock (the clock was ahead when it was written) gets
+# the time it is now, and CHANGED=1. No restart would make a process newer than the old time; one
+# started after this is not older than the new one. systemd compares a unit file's time with the one
+# it loaded, so a daemon-reload must follow.
+past_mtime() {
+  local f=$1 at now
+  at=$(stat -c %Y -- "$f") || die "could not read the time of $f"
+  now=$(date +%s)
+  if ((at <= now)); then return 0; fi
+  guard_path "$f"
+  log "$f is dated $(date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ), ahead of the clock; dating it now"
+  # -h, as stat reads it: a link's own time.
+  run touch -m -h -d "@$now" -- "$f" || die "could not set the time of $f"
+  CHANGED=1
+}
+
 pkg_installed() {
   local s
   s=$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null) || return 1
@@ -118,106 +135,6 @@ apt_ensure() {
   fi
   run apt-get update
   run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
-}
-
-# --- which stick (dongles.uat) ------------------------------------------------------
-
-# choose_uat: set UAT_SERIAL, "" for no 978 with UAT_WHY saying why, and UAT_DEV, the stick's
-# sysfs name, "" when it is not in. ⛔ Only a serial that passed uat_serial_usable gets into
-# UAT_SERIAL, and nothing else from station.yml reaches a unit, a udev rule or a command here.
-# READSB_NODE is the node of the stick with that serial when it is readsb that has it open, else "".
-UAT_SERIAL=
-UAT_WHY=
-UAT_DEV=
-READSB_NODE=
-choose_uat() {
-  local rc=0 v adsb n
-  UAT_SERIAL=
-  UAT_WHY=
-  UAT_DEV=
-  READSB_NODE=
-  scan_sticks
-  v=$(read_dongles uat) || rc=$?
-  case $rc in
-    0) ;;
-    3) UAT_WHY="station.yml's dongles.uat is null or absent"; return 0 ;;
-    4) UAT_WHY="station.yml's dongles.uat is a list or a mapping, not one serial"
-       warn "$UAT_WHY, so there is no 978: correct it to the 978 stick's serial, in quotes"
-       return 0 ;;
-    *) die "could not read dongles.uat from station.yml (exit $rc): see above" ;;
-  esac
-  if ! uat_serial_usable "$v"; then
-    UAT_WHY="station.yml's dongles.uat is '$(printable "$v")' (unusual characters shown as ?), which is not a usable serial"
-    warn "$UAT_WHY, so there is no 978: a usable one is 1 to 32 letters, digits, dashes or underscores, starting with a letter or digit. Correct dongles.uat, or give the stick such a serial with rtl_eeprom -s"
-    return 0
-  fi
-  rc=0
-  adsb=$(read_dongles adsb) || rc=$?
-  case $rc in
-    0|3|4) ;;
-    *) die "could not read dongles.adsb from station.yml (exit $rc): see above" ;;
-  esac
-  if [[ $adsb == "$v" ]]; then
-    UAT_WHY="station.yml gives dongles.uat and dongles.adsb the same serial, $v"
-    warn "$UAT_WHY, so there is no 978: the stick stays the 1090 radio's. Give the 978 stick a serial of its own with rtl_eeprom -s and set dongles.uat to it"
-    return 0
-  fi
-  if uat_serial_clashes "$v" "$adsb"; then
-    UAT_WHY="station.yml's dongles.uat, $v, starts or ends with dongles.adsb, $(printable "$adsb")"
-    warn "$UAT_WHY, so there is no 978: readsb matches the serial it is given by a stick's start or end too, so it could take the 978 stick when the 1090 one is out. Give the 978 stick a serial that neither starts nor ends with the 1090 one, with rtl_eeprom -s, and set dongles.uat to it"
-    return 0
-  fi
-  n=$(count_serial "$v")
-  if ((n > 1)); then
-    UAT_WHY="$n sticks on USB have the 978 serial $v"
-    warn "$UAT_WHY, so there is no 978: they cannot be told apart ($(sticks_text)). Give each its own serial, with one stick plugged in at a time: rtl_eeprom -d 0 -s <serial>, then replug it"
-    return 0
-  fi
-  UAT_SERIAL=$v
-  find_uat_stick
-  leave_readsbs_stick
-  if [[ -z $UAT_SERIAL ]]; then return 0; fi
-  if [[ -n $UAT_DEV ]]; then
-    log "the 978 stick, serial $v, is $UAT_DEV"
-  else
-    warn "THE 978 STICK IS NOT PLUGGED IN: no RTL-SDR on USB has the serial $v (sticks in: $(sticks_text)). 978 is set up and enabled all the same, and nothing is received until the stick is in; dump978-fa retries by itself, at most 2 minutes apart"
-  fi
-}
-
-# find_uat_stick: look at USB again and set UAT_DEV. apt and the build take minutes, in which a
-# stick can be plugged in, pulled, or come back under another number.
-find_uat_stick() {
-  local i
-  UAT_DEV=
-  scan_sticks
-  for i in "${!STICK_SERIALS[@]}"; do
-    if [[ ${STICK_SERIALS[i]} == "$UAT_SERIAL" ]]; then UAT_DEV=${STICK_DEVS[i]}; fi
-  done
-}
-
-# leave_readsbs_stick: when readsb has the stick UAT_DEV open, there is no 978, whatever
-# dongles.adsb says: that stick is the one recording 1090. Its node is kept in READSB_NODE, which
-# give_back_nodes leaves as it is.
-leave_readsbs_stick() {
-  local node pid
-  if [[ -z $UAT_DEV ]]; then return 0; fi
-  node=$(usb_node "$UAT_DEV") || return 0
-  pid=$(systemctl show -p MainPID --value readsb 2>/dev/null) || return 0
-  if [[ ! $pid =~ ^[1-9][0-9]*$ || " $(node_holders "$node")" != *" $pid "* ]]; then return 0; fi
-  UAT_WHY="station.yml's dongles.uat names the stick readsb has open, serial $UAT_SERIAL"
-  READSB_NODE=$node
-  UAT_SERIAL=
-  UAT_DEV=
-  warn "$UAT_WHY, so there is no 978: that stick stays the 1090 radio's. Correct dongles.uat and dongles.adsb to the serials of the two sticks (sticks in: $(sticks_text))"
-}
-
-# usb_node <sysfs name>: the device node of a USB device, /dev/bus/usb/BBB/DDD.
-usb_node() {
-  local b d
-  b=$(cat "$USB_DEVICES/$1/busnum" 2>/dev/null) || b=
-  d=$(cat "$USB_DEVICES/$1/devnum" 2>/dev/null) || d=
-  [[ $b =~ ^[0-9]+$ && $d =~ ^[0-9]+$ ]] || return 1
-  printf '%s/%03d/%03d\n' "$USB_NODES" "$((10#$b))" "$((10#$d))"
 }
 
 # --- the build ----------------------------------------------------------------------
@@ -305,17 +222,6 @@ render_udev_rule() {
 # The 978 stick's node is $UAT_USER's. Its group and mode stay the rtl-sdr rules' (plugdev, 0660).
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="2832|2838", ATTR{serial}=="$UAT_SERIAL", OWNER="$UAT_USER"
 EOF
-}
-
-# stop_if_running <unit>: stop it unless it is stopped already or not loaded. "activating", the
-# wait between restarts, counts as running.
-stop_if_running() {
-  local s
-  s=$(systemctl show -p ActiveState --value "$1" 2>/dev/null) || s=
-  case $s in
-    ''|inactive|failed) ;;
-    *) unit stop "$1" ;;
-  esac
 }
 
 # is_uat_node <node>: it is, at this moment, the node of a stick with the serial UAT_SERIAL.
@@ -512,8 +418,13 @@ EOF
 
 # restart_reason <unit> <binary>: print why the running process is stale, or nothing. Read from
 # the process, so a run killed between an install and its restart is caught by the next one.
+# ⚠️ A unit file dated ahead of the clock is skipped: it cannot be compared with the start. The
+# install has none by here, by past_mtime, unless the clock stepped back since. The verify changes no
+# file, so it skips one while it is ahead: that is --verify alone, or a clock that stepped back after
+# the install. If the time is still ahead at the next install, that dates the file and restarts the
+# program once.
 restart_reason() {
-  local u=$1 bin=$2 pid exe etimes groups
+  local u=$1 bin=$2 pid exe etimes now changed groups
   pid=$(systemctl show -p MainPID --value "$u" 2>/dev/null) || pid=0
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0
   exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
@@ -524,7 +435,11 @@ restart_reason() {
   etimes=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ') || etimes=
   if [[ ! $etimes =~ ^[0-9]+$ ]]; then
     echo "cannot read how long $u (PID $pid) has run"
-  elif (($(stat -c %Y "$UNIT_DIR/$u") > $(date +%s) - etimes)); then
+    return 0
+  fi
+  changed=$(stat -c %Y "$UNIT_DIR/$u") || changed=0
+  now=$(date +%s)
+  if ((changed > now - etimes && changed <= now)); then
     echo "$UNIT_DIR/$u changed after $u (PID $pid) started"
   elif [[ $u == "$DUMP978_UNIT" ]]; then
     groups=$(awk '/^Groups:/ { $1 = ""; print }' "/proc/$pid/status" 2>/dev/null | tr -d ' ') || groups=
@@ -565,10 +480,12 @@ try_unit() {
   unit "$1" "$2" || warn "systemctl $1 $2 failed; systemd goes on trying by the unit's Restart="
 }
 
-# start_or_restart <unit> <binary>: running, on what is installed. With the 978 stick out, a
-# dump978-fa already waiting between its retries is left to them.
+# start_or_restart <unit> <binary> <changed>: running, on what is installed. <changed> is 1 when this
+# run installed or re-dated the unit file: then it is restarted whatever the times say, since the clock
+# may have stepped in between. With the 978 stick out, a dump978-fa already waiting between its
+# retries is otherwise left to them.
 start_or_restart() {
-  local u=$1 bin=$2 state reason
+  local u=$1 bin=$2 changed=$3 state reason
   state=$(systemctl show -p ActiveState --value "$u" 2>/dev/null) || state=
   case $state in
     ''|inactive|failed)
@@ -582,30 +499,34 @@ start_or_restart() {
       fi ;;
   esac
   reason=$(restart_reason "$u" "$bin")
+  if [[ -z $reason && $changed == 1 ]]; then reason="this run installed or re-dated its unit"; fi
   if [[ -z $reason ]]; then reason=$(idle_reason "$u"); fi
   if [[ -n $reason ]]; then
     log "restarting $u: $reason"
     try_unit restart "$u"
   else
-    log "$u is $state on the installed binary and unit; not restarted"
+    log "$u is $state, and nothing shows it on an older binary or unit; not restarted"
   fi
 }
 
 install_units() {
-  local u changed=0
+  local u reload=0
+  local -A changed=()
   render_units
   for u in "$DUMP978_UNIT" "$SKYAWARE_UNIT"; do
     install_if_changed "$WORK/$u" "$UNIT_DIR/$u" 0644 root:root
+    past_mtime "$UNIT_DIR/$u"
+    changed[$u]=$CHANGED
     if ((CHANGED)) || [[ $(systemctl show -p NeedDaemonReload --value "$u" 2>/dev/null) == yes ]]; then
-      changed=1
+      reload=1
     fi
   done
-  if ((changed)); then run systemctl daemon-reload; fi
+  if ((reload)); then run systemctl daemon-reload; fi
   for u in "$DUMP978_UNIT" "$SKYAWARE_UNIT"; do
     enabled_at_etc "$UNIT_DIR/$u" || unit reenable "$u"
   done
-  start_or_restart "$DUMP978_UNIT" "$BIN_DIR/dump978-fa"
-  start_or_restart "$SKYAWARE_UNIT" "$BIN_DIR/skyaware978"
+  start_or_restart "$DUMP978_UNIT" "$BIN_DIR/dump978-fa" "${changed[$DUMP978_UNIT]}"
+  start_or_restart "$SKYAWARE_UNIT" "$BIN_DIR/skyaware978" "${changed[$SKYAWARE_UNIT]}"
 }
 
 # --- tar1090's two keys -----------------------------------------------------------------
@@ -759,11 +680,6 @@ as_user() {
   local u=$1
   shift
   setpriv --reuid="$u" --regid="$(id -g "$u")" --init-groups "$@"
-}
-
-# node_holders <node>: the PIDs that have it open, sorted, on one line.
-node_holders() {
-  find /proc/[0-9]*/fd -maxdepth 1 -lname "$1" 2>/dev/null | cut -d/ -f3 | sort -un | tr '\n' ' ' || true
 }
 
 # listeners_on_uat_port <ss -ltnH output>: each local address listening on UAT_PORT.
@@ -997,8 +913,9 @@ verify_loopback() {
   pass "port $UAT_PORT is open on no address but 127.0.0.1 (now: ${out:-closed})"
 }
 
-# verify_programs: what runs is what is installed, and tar1090's user may read skyaware978's file. A
-# program that is not running, or a file that is not there, is verify_flow's to report.
+# verify_programs: nothing shows a program older than what is installed, and tar1090's user may read
+# skyaware978's file. A program that is not running, or a file that is not there, is verify_flow's
+# to report.
 verify_programs() {
   local user u reason i
   user=$(systemctl show -p User --value tar1090 2>/dev/null) || user=
@@ -1016,7 +933,7 @@ verify_programs() {
     done
     [[ -z $reason ]] || die "$reason; run this step without --verify, which restarts it"
   done
-  pass "neither program runs an old binary or an old unit, and nothing keeps tar1090's user from $UAT_JSON_DIR/aircraft.json"
+  pass "nothing shows either program on an older binary or unit, and nothing keeps tar1090's user from $UAT_JSON_DIR/aircraft.json"
 }
 
 verify() {

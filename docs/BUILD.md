@@ -17,7 +17,8 @@ stationary is a **Pi 5** that boots from an NVMe drive ([§3c](#3c--stationary-a
 If you are building both rigs, the natural split is **more RAM → stationary**: it runs `tar1090`,
 an NVMe-backed archive, a feeder client and a second radio's decoder together. The portable rig runs a
 decoder, ~~an uploader~~ *an archive writer (corrected 2026-10-10: `bin/adsb-writer` records on the
-🎒 portable, and no uploader is written)* and
+🎒 portable, ~~and no uploader is written~~; corrected 2026-12-25: the uploader is written, and is
+installed on the 🏠 stationary only)* and
 (optionally) `rtl_airband`, which is comfortable in 1 GB.
 
 ⚠️ **Power is the real constraint, not RAM.** A Pi 4 pulls ~3–5 W idle and more with an SDR
@@ -88,7 +89,7 @@ Buy the shared core once per rig, then only the additions for the rig you are bu
 | # | Part | Notes |
 |---|---|---|
 | 1 | 🎒 **Raspberry Pi 4** (3 or Zero 2 W also fine); 🏠 **Raspberry Pi 5** | See [§1](#1-which-pi) |
-| 2 | **microSD, 32 GB, A2 / high-endurance** | Cheap cards are the usual cause of "it stopped working". 🏠 The Pi 5 boots from its NVMe drive instead (part 8 in [§3c](#3c--stationary-additions)) |
+| 2 | **microSD, 32 GB, A2 / high-endurance** | Cheap cards are the usual cause of "it stopped working". 🏠 The Pi 5 boots from its NVMe drive instead (part 8 in [§3c](#3c--stationary-additions)), but it needs a card once, to write that drive ([§8](#8-build-order), step 4c) |
 | 3 | **1090 MHz SDR** — FlightAware Pro Stick Plus~~, or RTL-SDR Blog **V4**~~ | ⭐ Best is a stick with a **built-in 1090 filter + LNA**. The V4's triple-tuned front end notches broadcast FM and DAB, which is most of what swamps a generic dongle near a city — but it carries **no 1090 SAW filter**, so a **1090 bandpass** inline is still the ADS-B upgrade. ⛔ A broadcast-AM reject high-pass is *not* that filter: it cuts below ~2 MHz and does nothing at 1090. ⛔ **A V4 needs current drivers — [§4](#4-drivers-first)**. *Added 2026-10-10: ⚠️ counterfeit V4s are sold, Amazon included; the stick first used here was an R820T2 board in a printed V4 case. Its EEPROM strings read the same as a genuine V3's, so the tuner name is the only tell: the hand check in [§8](#8-build-order) step 0. Buy from RTL-SDR Blog or a seller listed on rtl-sdr.com.* *Corrected 2026-10-10: struck ", or RTL-SDR Blog V4" from the part. A genuine V4 was not available to the builders, and RTL-SDR Blog has posted an end-of-line notice for it (<https://www.rtl-sdr.com/rtl-sdr-blog-v4-end-of-line/>). The 🎒 portable runs on a genuine RTL-SDR Blog V3, an R820T2 stick, on the packaged driver. The V4 notes in this row stay, for a V4 already in hand, and so does the counterfeit warning: counterfeit V4s are still sold.* |
 | 4 | **Coax + the right adapter** | ⚠️ Check connectors before ordering — FlightAware antennas are **N-female**, the sticks are **SMA-female**. You want an N-male → SMA-male cable, not a stack of adapters |
 | 5 | **Heatsink case, with a fan** | A Pi 4 throttles under sustained load, and [RADIOS.md](RADIOS.md) gives it real work. 🏠 The Pi 5's case is with part 8 in [§3c](#3c--stationary-additions) |
@@ -113,7 +114,7 @@ strict rule in [§8](#8-build-order); a drive it refuses is formatted by hand.*
 |---|---|---|
 | 6 | **FlightAware 26" antenna + mast/mount** | ⭐ **Height beats everything else you can buy.** Outdoors and high is worth more than any filter or LNA |
 | 7 | **Outdoor-rated coax, as short as the run allows** | ⚠️ Loss at 1090 MHz is brutal — LMR-400 over RG-58 for anything past a few meters, and put the LNA at the *antenna* end (the dongle's bias tee can power it) |
-| 8 | **NVMe drive, in a Pi 5 case that holds one** — here a SunFounder Pironman 5 | The rig boots from it, and the archive is a separate ext4 partition on it, labeled `adsb-archive`, made by hand when the drive is imaged: no step makes or formats it. Step 30 also takes a partition on another NVMe drive, or a USB drive on a USB 2 link. ⛔ Do not run a continuous archive onto the SD card. ℹ️ The case maker's fan and display software is not installed here; the larger case fans turn without it, and 25–29 °C was seen |
+| 8 | **NVMe drive, in a Pi 5 case that holds one** — here a SunFounder Pironman 5 | The rig boots from it, and the archive is a separate ext4 partition on it, labeled `adsb-archive`, made by hand when the drive is imaged ([§8](#8-build-order), step 4c): no step makes or formats it. Step 30 also takes a partition on another NVMe drive, or a USB drive on a USB 2 link. ⛔ Do not run a continuous archive onto the SD card. ℹ️ The case maker's fan and display software is not installed here; the larger case fans turn without it, and 25–29 °C was seen |
 | 9 | **Wall power supply — the official one for your Pi** | The Pi 5's own supply for a Pi 5; the 5 V 3 A one is a Pi 4's. Not a phone charger. Undervoltage is the same failure as in the field, just permanent |
 | 10 | ⛔ **Not** a GPS, and **not** an RTC | [§2](#2-two-rigs-not-one) — it has a network and a position that never moves; its clock is NTP only (`20-stationary-clock`). 📋 A GPS board for it is planned, not built |
 
@@ -141,7 +142,7 @@ and each slot goes on only once the one before it is boring.*
 *Corrected 2026-12-23: on the 🏠 home stationary, 978 MHz UAT comes first and VDL2 stays a later
 option. 978 was heard there in a hand test that day, with a FlightAware orange stick, a 978 antenna,
 a 978 MHz filter and a powered hub. `setup/steps/12-uat-decoder.sh`
-installs it where `station.yml` sets `dongles.uat` (2026-12-25: built, not yet run on a rig). That rig is a Pi 5, and the
+installs it where `station.yml` sets `dongles.uat` (2026-12-25: running on a Pi 5). That rig is a Pi 5, and the
 three-radio figure above is a Pi 4's.*
 
 ⚠️ **With two sticks in, give each its own EEPROM serial**
@@ -480,18 +481,23 @@ stands unchanged.
   gpsd + chrony              → position, and disciplined time (§6)
   i2c-rtc (ds3231)           → wall-clock across a boot, before GPS locks (§6b)
   rtl_airband                → ATC audio on a second dongle (RADIOS.md)
-  uploader (yours to write)  → reads aircraft.json + gpsd, spools to disk;
+  uploader (not here yet)    → reads aircraft.json + gpsd, spools to disk;
                                ships on the next network, never in the field
 ```
 
-*Corrected 2026-10-10: the "uploader (yours to write)" line. The uploader is not written, and its
-language is not chosen; once written it ships in this repo, not as something you write. The 🎒 portable
+*Corrected 2026-10-10: the "uploader (yours to write)" line. ~~The uploader is not written, and its
+language is not chosen; once written it ships in this repo, not as something you write.~~ The 🎒 portable
 runs an archive writer, `bin/adsb-writer`, which records `readsb`'s BEAST stream onto the archive
 drive, with the spool on that drive too. The data is moved off by a pull from your workstation over
 your home network, `tools/pull-archive`, ~~and `uploader.endpoint` stays null~~.*
 *Update 2026-11-11: the pull is live by default: the writer keeps recording, and the pull moves the
-closed files under `beast/` only. Nothing writes the spool yet, since the uploader is not written;
+closed files under `beast/` only. Nothing writes the spool yet~~, since the uploader is not written~~;
 a pull with `--end-session` ends the recording session and moves `spool/` too.*
+*Corrected 2026-12-25: the uploader is written, `bin/adsb-uploader`, and landed for the 🏠 stationary
+first ([§8](#8-build-order) step 4). `setup/steps/45-uploader.sh` refuses the 🎒 portable until its
+at-home and metered-link guards are built, so on this rig the pull is still how the data comes off.
+Nothing writes the spool still: the uploader takes closed files under `beast/`, never `spool/`. The
+line above read "uploader (yours to write)" until today.*
 
 ⛔ **The portable uploader does not upload in the field.** [§2](#2-two-rigs-not-one) means it
 literally: there is no network out there. It writes numbered batches to `spool_dir` for the whole
@@ -519,8 +525,8 @@ screen. ⛔ Nothing in the software should assume it reaches the internet.
   dump978-fa (step 12)       → 978 MHz on a second dongle, only if dongles.uat is set (§3d)
   dumpvdl2 (later option)    → ACARS/VDL2 on a dongle of its own (RADIOS.md)
   feeder client              → whatever aggregators you feed (§9)
-  archive writer (to write)  → BEAST to the archive drive, retention enforced in the writer (§9)
-  extractor (to write)       → pulls a time window back out of the archive (§9)
+  archive writer (step 40)   → BEAST to the archive drive, retention enforced in the writer (§9)
+  extractor (workstation)    → pulls a time window back out of the archive (§9)
 ```
 
 *Corrected 2026-10-10: the writer and the extractor are written. `bin/adsb-writer` is installed by
@@ -528,9 +534,12 @@ screen. ⛔ Nothing in the software should assume it reaches the internet.
 question is decided, so nothing
 installs it on this rig yet~~. `tools/adsb-extract` runs on a workstation, on pulled files.*
 *Corrected 2026-12-23: step 40 has run on both rigs since 2026-11-22 ([§8](#8-build-order)).*
+*Added 2026-12-25: with `dongles.uat` set, step 42 also records `dump978-fa`'s output to the archive drive,
+in `uat-air/` and `uat-ground/`. Not yet run on a rig.*
 
 📋 **~~The uploader, the archive writer and the extractor do not exist here yet.~~** *Corrected
-2026-10-10: the uploader does not exist here yet; the archive writer and the extractor do (above).*
+2026-10-10: ~~the uploader does not exist here yet;~~ the archive writer and the extractor do (above).*
+*Corrected 2026-12-25: so does the uploader, on the 🏠 stationary only (above).*
 Four rules worth following when you write ~~the first two~~ — the first three apply to any logger, the fourth is
 specific to a rig with no network:
 
@@ -546,7 +555,9 @@ specific to a rig with no network:
 *Corrected 2026-10-10: struck "the first two" above. They were the first two of the three the
 struck sentence before them named: the uploader and the archive writer. The archive writer,
 `bin/adsb-writer`, is written (above); whether it follows these rules is not checked here. The
-rules apply to the uploader, still to be written.*
+rules apply to the uploader~~, still to be written~~.*
+*Corrected 2026-12-25: the uploader, `bin/adsb-uploader`, is written too; whether it follows these
+rules is not checked here.*
 
 ---
 
@@ -661,8 +672,8 @@ on the other rig `update.sh` skips it.*
   installer from a pinned commit. ⚠️ Its aircraft database, `tar1090-db`, is not pinned. Step 1.
 - `12-uat-decoder`: 978 UAT on the map, on a rig whose `station.yml` gives the 978 stick's serial in
   `dongles.uat`: `dump978-fa` and `skyaware978`, built from source at a pinned commit, and `tar1090`'s
-  two 978 keys. With the key null or absent it installs nothing. *Added 2026-12-25; not yet run on a
-  rig.*
+  two 978 keys. With the key null or absent it installs nothing. *Added 2026-12-25; ~~not yet run on a
+  rig~~ running on a Pi 5 since the same day.*
 - `15-stationary-position` 🏠: `bin/adsb-position`, a socket-activated responder that serves
   `station.yml`'s position to readsb on `127.0.0.1:2947` in gpsd's protocol. *Added 2026-11-22;
   step 4b below.*
@@ -670,12 +681,23 @@ on the other rig `update.sh` skips it.*
 - `20-stationary-clock` 🏠: `chrony` on NTP only, `bin/clock-preflight`, and on Wi-Fi the burst
   timer. *Added 2026-11-22.*
 - `30-archive-drive`: mounts the archive drive (a USB drive, or an NVMe partition) and installs `bin/archive-preflight`; after the
-  clock step and before the writer. It never formats. *Both rigs since 2026-11-22 (was 🎒).*
+  clock step and before the writer. It never formats. *Both rigs since 2026-11-22 (was 🎒).* *Added
+  2026-12-25; not yet run on a rig:* it gives the drive's top folder to root, with read and enter alone for
+  everyone else, and so does `archive-preflight` at each run.
 - `40-archive-writer`: `bin/adsb-writer` and its unit. *Both rigs since 2026-11-22 (was 🎒).*
+- `42-uat-writer`: records 978 UAT, on a rig whose `station.yml` gives the 978 stick's serial in
+  `dongles.uat`: two more instances of `bin/adsb-writer`, into `uat-air/` and `uat-ground/` beside `beast/`.
+  With the key null or absent it installs nothing, except on a rig that has recorded 978 before: there it
+  installs a 10-minute job that deletes the leftover 978 files, oldest first, when the drive runs low.
+  *Added 2026-12-25; not yet run on a rig.*
 - `45-uploader` 🏠: `bin/adsb-uploader` and its 10-minute timer, which copy closed files to the
   store, check each, and delete the local copy. Off until `uploader.enabled` is true. *Added
   2026-11-22; step 4b below.*
 - `50-updater`: the updater, its timer and the login banner.
+- `55-security`: `unattended-upgrades`, switched off on its own schedule, and the apt configuration the
+  updater runs it with: Debian's security updates, and four packages from the Raspberry Pi archive
+  (`openssl`, `libssl3t64`, `openssl-provider-legacy`, `wpasupplicant`); never the kernel, firmware,
+  EEPROM or Tailscale, and no automatic reboot. Both rigs. *Added to this list 2026-12-25.*
 - `58-maintenance-window`: the maintenance window, `adsb-maintenance-window.service`, which stops
   the writer while an update runs; its cap is 2 h on the 🎒 portable and 50 min on the 🏠
   stationary. *Added 2026-11-22.*
@@ -687,6 +709,10 @@ on the other rig `update.sh` skips it.*
   off until `update.home_ssid` is set; on the 🏠 stationary it runs nightly at 04:30 and opens a
   window only when `adsb-update --check` reports an update pending that the updater's gate would let it run. *Was
   `70-portable-home-update` 🎒 until 2026-11-22.*
+- `75-stationary-health` 🏠: the health sender, `bin/adsb-health`, and its 5-minute timer, which post
+  alerts to Discord and a heartbeat to healthchecks.io. You paste the two URLs by hand into
+  `/etc/adsb-receiver/health.secrets`. *Added 2026-12-25; on the home rigs since 2026-12-23. With
+  `dongles.uat` set it also has two 978 alerts, not yet run on a rig.*
 - `80-portable-slate` 🎒: the field display, `bin/adsb-slate`, which draws the camera slate on
   tty1, the HDMI console, in place of tty1's login prompt.
 
@@ -766,7 +792,8 @@ and no script can pass them for you:
    *Added 2026-12-23: B and C describe the stand-in, a Pi 4 on Wi-Fi with a USB archive drive. The
    🏠 home stationary is now a Pi 5 on Ethernet that boots from NVMe, its archive a partition labeled
    `adsb-archive` on the same drive ([§3c](#3c--stationary-additions)). There, make that partition
-   when you image the drive (this file has no procedure for it), plug in no USB drive, and leave out
+   when you image the drive (~~this file has no procedure for it~~ step 4c below, added 2026-12-25),
+   plug in no USB drive, and leave out
    `--set archive.min_free_gb=4`.*
 
    | Part | Your time |
@@ -838,6 +865,102 @@ and no script can pass them for you:
    minutes, but it needs `gcloud` installed and signed in on your machine, and the shared drive's
    membership is still a Drive setting. D can be done for you through the Drive connector, which
    leaves you the `state.json` look. ⚠️ *Not automatic yet:* updates on a recording stationary.
+
+   **4c. 🏠 Imaging the NVMe drive (Pi 5).** *Added 2026-12-25.* ⏱️ **Your hands-on time: about 30
+   minutes, once** (an estimate, not timed). You boot the Pi from an SD card and write the NVMe drive
+   from there. At the end, partition 1 is the boot partition, partition 2 is the root, up to 64 GiB,
+   and partition 3 is ext4, labeled `adsb-archive`, over the rest. Step 30 mounts partition 3: ⛔ do not
+   add it to `/etc/fstab`. ⚠️ A drive over 2 TiB does not fit the image's MBR partition table.
+
+   ⚠️ *What has been tried:* on 2026-12-25 the image, its checksum, and the partition and filesystem
+   commands of steps 3 and 4 were run on a 256 GB image file (a 63.5 GiB root, a 174 GiB archive, a
+   clean `e2fsck`), and step 5's `sed`, `printf` and `grep` lines on sample files. Since 2026-12-23 a
+   Pi 5 in a Pironman 5 case has run from an NVMe drive with this layout, these boot-file changes and
+   this boot order, its SD card left in, but it was not made by typing these commands. Nobody has yet
+   typed them from start to finish on a Pi.
+
+   *1. The SD card.* With Raspberry Pi Imager 2.x, write Raspberry Pi OS Lite 64-bit, with the user,
+   password, SSH key, Wi-Fi country and hostname set. (Imager 1.x cannot customize trixie images, by
+   Raspberry Pi's documentation.) Fit the NVMe drive, boot the Pi from the card, and log in over SSH.
+
+   *2. Find the drive, and check that you are on the SD card:*
+
+   ```
+   findmnt -no SOURCE /        # must start /dev/mmcblk
+   lsblk -o NAME,SIZE,MODEL,SERIAL,PTUUID,MOUNTPOINTS
+   ```
+
+   The commands below assume that the NVMe drive is `/dev/nvme0n1`, that it is the only one, and that
+   nothing on it is mounted. If it is not listed, an adapter that is not a HAT+ may need
+   `dtparam=pciex1` in `/boot/firmware/config.txt` and a reboot (documented). If yours did, the same
+   line goes in the new drive's `config.txt` too, which is `/mnt/config.txt` during step 5 (inferred,
+   not tried).
+
+   *3. Download the image, check it, and write it.* ⛔ **`wipefs` and `dd` ERASE the whole NVMe drive.**
+   Go on past the `sha256sum` line only if it says `OK`.
+
+   ```
+   cd /var/tmp
+   curl -fLO https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2026-12-22/2026-12-22-raspios-trixie-arm64-lite.img.xz
+   echo "3b8aa46f9bbac4bbcf38aeda827e2856c610b293deb283e71a9ed07bcaf592dc  2026-12-22-raspios-trixie-arm64-lite.img.xz" | sha256sum -c
+   sudo wipefs --all /dev/nvme0n1
+   xz -dc 2026-12-22-raspios-trixie-arm64-lite.img.xz | sudo dd of=/dev/nvme0n1 bs=4M iflag=fullblock conv=fsync status=progress
+   sudo partprobe /dev/nvme0n1
+   ```
+
+   A newer image has its own checksum, on Raspberry Pi's download page. These steps were checked
+   against this one.
+
+   *4. The partitions:*
+
+   ```
+   sudo parted -s /dev/nvme0n1 resizepart 2 64GiB
+   sudo udevadm settle
+   sudo e2fsck -f -p /dev/nvme0n1p2
+   sudo resize2fs /dev/nvme0n1p2
+   sudo parted -s /dev/nvme0n1 mkpart primary ext4 64GiB 100%
+   sudo udevadm settle
+   sudo wipefs --all /dev/nvme0n1p3
+   sudo mkfs.ext4 -L adsb-archive -m 0 /dev/nvme0n1p3
+   sudo tune2fs -c 1 /dev/nvme0n1p3
+   ```
+
+   `tune2fs -c 1` asks for an fsck on every mount. Step 30's mount unit runs that check before it
+   mounts the archive, and its verify fails if the count is not 1.
+
+   *5. Before the first boot, copy the login, and stop the root growing over partition 3.*
+   `my-station` stands for the name you choose: it becomes the store's folder for this rig, as B in
+   4b says.
+
+   ```
+   sudo mount /dev/nvme0n1p1 /mnt
+   sudo cp /boot/firmware/{user-data,meta-data,network-config} /mnt/
+   sudo sed -i 's/^hostname:.*/hostname: my-station/' /mnt/user-data
+   printf '\ngrowpart: {mode: "off"}\nresize_rootfs: false\n' | sudo tee -a /mnt/user-data >/dev/null
+   words=$(grep -oE '(cfg80211[.]ieee80211_regdom|ds)=[^ ]+' /boot/firmware/cmdline.txt | tr '\n' ' ')
+   sudo sed -i -e 's/ resize$//' -e "s/\$/ ${words% }/" /mnt/cmdline.txt
+   cat /mnt/cmdline.txt
+   sudo umount /mnt
+   ```
+
+   What `cat` prints must be one line, without the word `resize`, and with the `ds=nocloud;i=…`
+   word from the SD card. With `resize` left in, the first boot grows partition 2 and gives the disk a new id. ⚠️
+   `user-data` holds a password hash: do not post it.
+   Then run step 2's `lsblk` again and compare the `PTUUID` column: the NVMe drive's must differ from
+   the SD card's. It does once the SD card has done its own first boot (inferred). ⛔ If the two are
+   equal, stop.
+
+   *6. The boot order, last.* Run `sudo rpi-eeprom-config --edit`, set `BOOT_ORDER=0xf416`, and keep
+   the other lines. It reads from right to left: NVMe, SD card, USB, repeat. The documented
+   alternative is `raspi-config`, Advanced Options, Boot Order. An adapter that is not a HAT+ may also
+   need `PCIE_PROBE=1` there, in the `rpi-eeprom-config` file (documented). Then `sudo reboot`.
+
+   *7. The check.* `findmnt /` must show `/dev/nvme0n1p2`, and `lsblk -o NAME,SIZE,LABEL` a root of
+   about 63.5G and `adsb-archive` over the rest. If `findmnt` shows `mmcblk`, the Pi booted the SD
+   card. Leave the SD card in until this has worked: it is the way back. The new system has new SSH
+   host keys, so SSH warns if you reuse the SD card's name or address.
+   Then the one command, as C in 4b has it, with the changes 4b's 2026-12-23 note gives for an NVMe
+   rig: no USB drive, and no `--set archive.min_free_gb=4`.
 5. ⭐ **Add a second radio only after all of the above is boring.** Adding dongles is exactly what
    destabilizes a working rig — see [RADIOS.md](RADIOS.md). ➡️ Order its parts at this point, not
    with the first order: [§3d](#3d--the-second-radio--either-rig).

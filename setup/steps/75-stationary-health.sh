@@ -51,11 +51,19 @@
 #     through the adsb-operator group.
 #   - adsb-health.timer: every 5 minutes on the wall clock (OnCalendar=*:0/5). The service's
 #     TimeoutStartSec=280s sits above bin/adsb-health's RUN_BOUND_S (the worst case of its bounded
-#     calls, 230 s) and under the 5-minute period; tests/test_adsb_health.py checks both.
-# station.yml gives the unit two values, rendered into its command line, so the sender never opens
-# station.yml (the position file): archive.min_free_gb (the alert is at half of it) and
-# health.coarse_is_normal (true or false; absent is false). An edit to either takes effect at this
-# step's next run.
+#     calls, 260 s) and under the 5-minute period; tests/test_adsb_health.py checks both.
+# station.yml gives the unit three values, rendered into its command line, so the sender never opens
+# station.yml (the position file): archive.min_free_gb (the alert is at half of it),
+# health.coarse_is_normal (true or false; absent is false), and whether dongles.uat is a usable 978
+# serial (--uat: the two 978 alerts and the daily post's 978 line; without it the command line has
+# nothing about 978). An edit to any of them takes effect at this step's next run.
+# --uat is judged from station.yml's text alone, by the helpers in lib.sh that step 12 uses. Step 12
+# also takes the serial as null for what it finds on USB (two sticks with it, or readsb has the stick
+# open). That is not looked at here: the render would then change with what is plugged in, and the
+# owner did ask for 978, so "978 not recording" is the true answer if the writers are set up.
+# The 978 files are readable in this sandbox as it is: the writers' directories through adsb-operator,
+# like the 1090 writer's, and /run/skyaware978 by anyone (0755, step 12). One that opens and cannot be
+# used is a warning in the verify, never a failure: 978 content does not hold an update.
 #
 # ⚠️ A rollback to a tree without this step leaves all of it installed and running (update.sh's
 #    LEFTOVERS: this step's name goes into status.json's rollback.leftovers_possible). The sender
@@ -132,6 +140,26 @@ fi
 [[ $COARSE == true || $COARSE == false ]] \
   || die "health.coarse_is_normal is '$COARSE'; it must be true or false (or absent, which is false)"
 
+# uat_wanted: true if station.yml's dongles.uat is a serial step 12 would take from its text (header).
+uat_wanted() {
+  local rc=0 uat other=''
+  uat=$(read_dongles uat) || rc=$?
+  case $rc in
+    0) ;;
+    3|4) return 1 ;;
+    *) die "could not read dongles.uat from station.yml (exit $rc): see above" ;;
+  esac
+  uat_serial_usable "$uat" || return 1
+  other=$(read_dongles adsb) || rc=$?
+  case $rc in
+    0|3|4) ;;
+    *) die "could not read dongles.adsb from station.yml (exit $rc): see above" ;;
+  esac
+  ! uat_serial_clashes "$uat" "$other"
+}
+UAT_ARGS=()
+if uat_wanted; then UAT_ARGS=(--uat); fi
+
 WORK=$(mktemp -d)
 # The timer first: a step that dies after its repair stopped the timer starts it again (lib.sh's
 # restart_stopped_timer).
@@ -204,7 +232,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=$HEALTH --min-free-gb $MIN_FREE_GB --coarse-is-normal $COARSE
+ExecStart=$HEALTH --min-free-gb $MIN_FREE_GB --coarse-is-normal $COARSE${UAT_ARGS[*]:+ ${UAT_ARGS[*]}}
 $(sandbox_props)
 Nice=10
 TimeoutStartSec=280s
@@ -414,7 +442,7 @@ verify() {
   while IFS= read -r p; do props+=(-p "$p"); done < <(sandbox_props)
   log "$HEALTH --dry-run under the unit's identity and sandbox (raw output follows)"
   bounded_dry_run "$DRY_RUN_MAX_S" "$WORK/dry-run" "${props[@]}" -- \
-    "$HEALTH" --dry-run --min-free-gb "$MIN_FREE_GB" --coarse-is-normal "$COARSE" || rc=$?
+    "$HEALTH" --dry-run --min-free-gb "$MIN_FREE_GB" --coarse-is-normal "$COARSE" "${UAT_ARGS[@]}" || rc=$?
   out=$(<"$WORK/dry-run")
   printf '%s\n----\n' "${out:-(no output)}"
   ((DRY_RUN_STOPPED == 0 || rc == 3)) \
@@ -428,6 +456,9 @@ verify() {
   fi
   if grep -qE '^input [a-z.]+: absent$' <<<"$out"; then
     warn "an input the sender reads is not written yet (above): its conditions have no judgment until it is"
+  fi
+  if grep -qE '^input (uat-(air|ground)-writer/writer|skyaware978/aircraft)[.]json: (absent|unusable)$' <<<"$out"; then
+    warn "a 978 file the sender reads is not there or not usable (above): if that lasts, the 978 alerts or the daily post say so"
   fi
   pass "$HEALTH --dry-run read every input as $HEALTH_USER in the unit's sandbox (it posts nothing; the network is never judged here)"
 

@@ -8,12 +8,14 @@
 # and path of the step, as written, and runs them under setup/lib.sh with set -euo pipefail; what
 # installs or builds is replaced by a line saying it was reached. The paths point into a scratch
 # directory, sysfs and /dev/bus/usb included, and "root:root" is the test's own user. systemctl,
-# udevadm, chown and id are stubs that write each change they are asked for to one log, in order.
+# udevadm, chown and id are stubs that write each change they are asked for to one log, in order; ps
+# and date are stubs that answer truly unless a test sets otherwise.
 # Not covered: whether udev, systemd or tar1090 act as the step expects. Needs bash and python3-yaml.
 
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -77,6 +79,10 @@ esac''',
     "getent": '[[ -e $T/uid ]] && echo dump978',
     "useradd": 'echo "useradd $*" >>"$T/calls"; echo 990 >"$T/uid"',
     "usermod": 'echo "usermod $*" >>"$T/calls"',
+    # ETIMES: how long a process is said to have run. BEHIND: seconds the clock is behind the files'.
+    "ps": 'if [[ -n ${ETIMES:-} ]]; then echo "$ETIMES"; else exec /usr/bin/ps "$@"; fi',
+    "date": 'if [[ $* == +%s ]]; then echo $(($(/usr/bin/date +%s) - ${BEHIND:-0})); '
+            'else exec /usr/bin/date "$@"; fi',
 }
 
 
@@ -453,7 +459,7 @@ class Usable(Harness):
 
     def restarts(self, unit):
         self.calls.write_text("")
-        self.ok(f"restart_reason() {{ :; }}; choose_uat; start_or_restart {unit}.service x")
+        self.ok(f"restart_reason() {{ :; }}; choose_uat; start_or_restart {unit}.service x 0")
         return self.log()
 
     def test_an_active_dump978_that_does_not_hold_the_stick_is_restarted(self):
@@ -496,6 +502,129 @@ class Usable(Harness):
             self.assertEqual(r.returncode, 1)
             self.assertIn("without a usable serial", r.stderr)
         self.assertEqual(list((self.t / "work").iterdir()), [])
+
+
+class Stale(Harness):
+    """A running program judged by its unit file's time, in the install and in the verify."""
+    UNITS = {"dump978-fa": "dump978-fa.service", "skyaware978": "skyaware978.service"}
+    # No supplementary groups, unless a test says otherwise: the stand-ins have the test user's.
+    SCRIPT = ('BIN_DIR=$T/programs; awk() { echo "${GROUPS_READ:-}"; }; sleep() { :; }; as_user() { :; }\n'
+              'systemctl() { case $* in *" User "*) echo tar1090 ;; *) command systemctl "$@" ;; esac; }\n')
+
+    def setUp(self):
+        super().setUp()
+        (self.t / "programs").mkdir()
+        for name, unit in self.UNITS.items():
+            program = self.t / "programs" / name
+            shutil.copy(shutil.which("bash"), program)
+            p = subprocess.Popen([program, "-c", "read -r x"], stdin=subprocess.PIPE)
+            self.addCleanup(p.stdin.close)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            (self.t / "pid" / name).write_text(f"{p.pid}\n")
+            (self.t / "state" / name).write_text("active\n")
+        self.restarted()
+        for unit in self.UNITS.values():
+            self.dated(unit, 5000)
+
+    def dated(self, unit, ago):
+        os.utime(self.t / "units" / unit, (time.time() - ago,) * 2)
+
+    def mtime(self, unit):
+        return int((self.t / "units" / unit).stat().st_mtime)
+
+    def restarted(self, script="", **env):
+        """What install_units restarts. The date stub's clock is BEHIND the files' by that many seconds."""
+        self.calls.write_text("")
+        self.ok(self.SCRIPT + script + "UAT_SERIAL=978; install_units", **env)
+        return [c for c in self.log() if " restart " in c]
+
+    def verified(self, **env):
+        return self.bash(self.SCRIPT + "verify_programs", **env)
+
+    def test_a_unit_newer_than_the_process_restarts_it_and_fails_the_verify(self):
+        self.assertEqual(self.restarted(ETIMES="1000"), [])
+        self.assertEqual(self.verified(ETIMES="1000").returncode, 0)
+        for unit in self.UNITS.values():
+            with self.subTest(unit):
+                self.dated(unit, 500)
+                self.assertEqual(self.restarted(ETIMES="1000"), [f"systemctl restart {unit}"])
+                r = self.verified(ETIMES="1000")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{unit} changed after", r.stderr)
+                self.dated(unit, 5000)
+
+    def test_a_unit_dated_ahead_of_the_clock_is_dated_now_and_restarted_once(self):
+        for unit in self.UNITS.values():
+            with self.subTest(unit):
+                self.dated(unit, -3600)
+                began = int(time.time())
+                self.assertEqual(self.restarted(ETIMES="1000"), [f"systemctl restart {unit}"])
+                self.assertIn("systemctl daemon-reload", self.log())
+                self.assertTrue(began <= self.mtime(unit) <= time.time(), self.mtime(unit) - began)
+                # The process that restart gave, 5 s on.
+                later = {"BEHIND": "-5", "ETIMES": "5"}
+                self.assertEqual(self.restarted(**later), [])
+                self.assertEqual(self.log(), [])
+                self.assertEqual(self.verified(**later).returncode, 0)
+                self.dated(unit, 5000)
+
+    def test_a_unit_changed_just_before_the_clock_steps_back_is_applied(self):
+        for unit in self.UNITS.values():
+            with self.subTest(unit):
+                (self.t / "units" / unit).write_text("an older unit\n")
+                self.dated(unit, 5000)
+                step_back = ('systemctl() { if [[ $1 == daemon-reload ]]; then export BEHIND=3600; fi; '
+                             'command systemctl "$@"; }\n')
+                self.assertEqual(self.restarted(step_back, ETIMES="1000"), [f"systemctl restart {unit}"])
+                # Its time is ahead of the clock now, which the verify leaves.
+                self.assertEqual(self.verified(BEHIND="3600", ETIMES="1").returncode, 0)
+                self.dated(unit, 5000)
+
+    def test_a_time_the_clock_passes_before_the_verify_does_not_fail_it(self):
+        for unit in self.UNITS.values():
+            with self.subTest(unit):
+                self.dated(unit, -30)
+                restarted = self.restarted(ETIMES="1000")
+                # A minute on: the process that run left.
+                r = self.verified(BEHIND="-60", ETIMES="60" if restarted else "1060")
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(restarted, [f"systemctl restart {unit}"])
+                self.dated(unit, 5000)
+
+    def test_a_unit_dated_this_second_is_not_ahead_and_a_start_in_it_is_not_older(self):
+        # The clock is stopped, at the unit's time.
+        stopped = 'date() { if [[ $* == +%s ]]; then echo 1800000000; else command date "$@"; fi; }; '
+        for unit in self.UNITS.values():
+            with self.subTest(unit):
+                os.utime(self.t / "units" / unit, (1800000000,) * 2)
+                other = next(u for u in self.UNITS.values() if u != unit)
+                os.utime(self.t / "units" / other, (1700000000,) * 2)
+                self.assertEqual(self.restarted(stopped, ETIMES="1"), [f"systemctl restart {unit}"])
+                self.assertEqual(self.restarted(stopped, ETIMES="0"), [])
+                self.assertEqual(self.bash(self.SCRIPT + stopped + "verify_programs", ETIMES="0").returncode, 0)
+                self.assertEqual(self.mtime(unit), 1800000000)
+
+    def test_the_verify_alone_skips_a_time_ahead_and_leaves_it(self):
+        tail = "choose_uat\nif ((VERIFY_ONLY == 0))" + STEP.read_text().split("\nchoose_uat\nif ((VERIFY_ONLY == 0))")[1]
+        for unit in self.UNITS.values():
+            with self.subTest(unit):
+                self.dated(unit, -3600)
+                before = (self.t / "units" / unit).stat()
+                self.calls.write_text("")
+                r = self.bash(self.SCRIPT + "choose_uat() { UAT_SERIAL=978; }; verify() { verify_programs; }\n"
+                              "VERIFY_ONLY=1\n" + tail, ETIMES="1000")
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                after = (self.t / "units" / unit).stat()
+                self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+                self.assertEqual(self.log(), [])
+                self.dated(unit, 5000)
+
+    def test_a_unit_dated_ahead_of_the_clock_hides_no_other_reason(self):
+        self.dated("dump978-fa.service", -3600)
+        self.assertIn("supplementary groups", self.verified(GROUPS_READ=" 990 46").stderr)
+        (self.t / "programs/dump978-fa").unlink()
+        self.assertIn("not the installed", self.verified().stderr)
 
 
 class Units(Harness):

@@ -3,7 +3,8 @@
 # setup/steps/30-archive-drive.sh's transport check: a USB archive must be on a 480 Mb/s link, an
 # NVMe one must be a partition of a PCIe NVMe disk (A5 of #33, PLAN §9h), and anything else fails.
 # Also format_help's NVMe warning, the installed mount unit's text, and the weekly trim's drop-in on
-# fstrim.service: installed for an NVMe archive, absent (and removed) for a USB one.
+# fstrim.service: installed for an NVMe archive, absent (and removed) for a USB one. And the repair of
+# the drive's top directory, and verify's check of it.
 #
 # The step itself is not run: it needs root, systemd and a real drive. The test takes the functions,
 # as written, out of the step (a renamed one fails here rather than testing nothing) and runs them
@@ -27,7 +28,8 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STEP = ROOT / "setup/steps/30-archive-drive.sh"
 FUNCS = ("usb_device_above", "check_transport", "check_nvme_partition", "format_help", "render_units",
-         "install_if_changed", "render_trim", "trim_loaded", "archive_on_nvme", "install_trim", "check_trim")
+         "install_if_changed", "render_trim", "trim_loaded", "archive_on_nvme", "install_trim", "check_trim",
+         "install_drive_dirs", "check_top_dir")
 DISTRO = "/sbin/fstrim --listed-in /etc/fstab:/proc/self/mountinfo --verbose --quiet-unsupported"
 # is-enabled and is-active read files; show prints the distro's entry, then the drop-in as it was at
 # the last daemon-reload.
@@ -83,6 +85,8 @@ class Step30(unittest.TestCase):
             (stubs / name).write_text(f"#!/usr/bin/env bash\necho '{name} stub'\n")
             (stubs / name).chmod(0o755)
         self.assertIn("\n  check_trim\n", verify, "verify no longer checks the trim")
+        self.assertRegex(verify, r'(?s)\n  "\$PREFLIGHT" \|\| rc=\$\?\n.*\n  check_top_dir "\$rc"\n',
+                         "verify no longer checks the top directory after the preflight")
         self.assertIn("\n  install_trim\n", function_text(src, "install_step"))
         self.trim_vars = "".join(re.search(rf"^{v}=.*\n", src, re.M).group(0) for v in ("TRIM_DROPIN", "TRIM_SH"))
         self.dropin = self.t / "units/fstrim.service.d/adsb-receiver.conf"
@@ -158,6 +162,56 @@ class Step30(unittest.TestCase):
         self.assertNotIn("PASS", self.out)
         for text in texts:
             self.assertIn(text, r.stderr)
+
+    # --- the drive's top directory --------------------------------------------------------
+
+    def test_a_top_directory_is_made_roots_alone_to_write_and_open_to_all_first(self):
+        chmod = "chmod go-w,a+rx"
+        for top, wanted in (("root:root 755", []), ("root:root 2755", []), ("root:root 700", [chmod]),
+                            ("root:root 750", [chmod]), ("root:root 2770", [chmod]), ("root:root 711", [chmod]),
+                            ("someone:root 755", ["chown root:root"]), ("root:users 755", ["chown root:root"]),
+                            ("root:root 775", [chmod]), ("root:root 757", [chmod]),
+                            ("someone:users 1777", ["chown root:root", chmod])):
+            with self.subTest(top=top):
+                mp = self.t / "archive"
+                owner, mode = top.split()
+                # Every change is printed, not made; beast/ and spool/ are as they should be.
+                r = self.run_fn(
+                    f"MP={mp} USER_NAME=w GROUP_NAME=g; mkdir -p {mp}/beast {mp}/spool\n"
+                    "mountpoint() { :; }; run() { echo \"RAN $*\"; }\n"
+                    f"stat() {{ local o=w:g m=2770; if [[ $3 == {mp} ]]; then o={owner} m={mode}; fi\n"
+                    "  case $2 in %U:%G) echo $o ;; %a) echo $m ;; *) echo $o $m ;; esac; }\n"
+                    "install_drive_dirs")
+                self.assertEqual(r.returncode, 0, self.out)
+                self.assertEqual([line for line in r.stdout.splitlines() if line.startswith("RAN ")],
+                                 [f"RAN {w} {mp}" for w in wanted])
+
+    def test_the_top_directorys_mode_after_the_repair(self):
+        mp = self.t / "archive"
+        mp.mkdir()
+        for before, after in ((0o700, 0o755), (0o750, 0o755), (0o2770, 0o2755), (0o777, 0o755), (0o755, 0o755)):
+            with self.subTest(before=oct(before)):
+                mp.chmod(before)
+                # The chmod is made, the chown is not; the directory's mode is the real one.
+                r = self.run_fn(
+                    f"MP={mp} USER_NAME=w GROUP_NAME=g; mkdir -p {mp}/beast {mp}/spool\n"
+                    "mountpoint() { :; }; run() { [[ $1 == chown ]] || \"$@\"; }\n"
+                    f"stat() {{ local o=w:g m=2770; if [[ $3 == {mp} ]]; then o=root:root m=$(command -p stat -c %a {mp}); fi\n"
+                    "  case $2 in %U:%G) echo $o ;; %a) echo $m ;; *) echo $o $m ;; esac; }\n"
+                    "install_drive_dirs")
+                self.assertEqual(r.returncode, 0, self.out)
+                self.assertEqual(mp.stat().st_mode & 0o7777, after)
+
+    def test_verify_fails_on_a_wrong_top_directory_unless_the_preflight_was_not_ready(self):
+        for top, good in (("root:root 755", True), ("root:root 2755", True), ("root:root 700", False),
+                          ("root:root 2770", False), ("root:root 750", False), ("root:root 775", False),
+                          ("root:root 757", False), ("someone:root 755", False), ("root:users 755", False), ("", False)):
+            for rc in (0, 2):
+                with self.subTest(top=top, rc=rc):
+                    r = self.run_fn(f"stat() {{ [[ -n '{top}' ]] && echo '{top}'; }}\ncheck_top_dir {rc}")
+                    self.assertEqual(r.returncode, 0 if good or rc == 2 else 1, self.out)
+                    self.assertEqual("PASS" in self.out, good, self.out)
+                    self.assertEqual("WARNING" in self.out, not good and rc == 2, self.out)
 
     # --- USB ------------------------------------------------------------------------------
 

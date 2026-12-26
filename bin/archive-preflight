@@ -3,16 +3,30 @@
 #
 # archive-preflight: is the archive drive ready to record onto, now? PLAN §9m.
 # Installed by setup/steps/30-archive-drive.sh to /usr/local/bin/archive-preflight
-# (copied, so it runs outside the clone). Runs as root. Takes no arguments.
+# (copied, so it runs outside the clone). Runs as root.
+#
+#   archive-preflight                                        the 1090 archive, beast/ and spool/
+#   archive-preflight --stream beast|uat-air|uat-ground      the same (beast), or one 978 stream's
+#
+# A 978 run makes the same checks of the drive, and creates, repairs and probes its own directory
+# only (uat-air/ or uat-ground/). It probes as that stream's writer runs: adsb-uat, with the group
+# adsb-operator, in a sandbox like the writer's. A 1090 run never touches those two.
+#
+# One lock serializes every run, since three units can start at boot. ⛔ It never costs the 1090
+# recording: a 1090 run that cannot have it within LOCK_WAIT_S warns and carries on without it. A
+# 978 run then exits 1, and its unit retries.
 #
 # The readiness tier (PLAN §9c). Its exit codes are a fixed interface (PLAN §9i):
 #   0  ready
 #   2  not ready, for a reason outside the rig, printed: no labeled device, more
-#      than one, not mounted, not ext4, mounted read-only, beast/ or spool/
-#      a symbolic link or cannot be created, the probe failed for a reason
-#      other than a full drive
-#   1  the check itself could not run: not root, station.yml unreadable or
-#      missing its archive keys, a required tool missing, no adsb-receiver user
+#      than one, not mounted, not ext4, mounted read-only, a directory of this
+#      run's a symbolic link or cannot be created, the drive's top directory not
+#      root's, writable by others or closed to them, and not repairable, the probe
+#      failed for a reason other than a full drive
+#   1  the check itself could not run: a bad argument, not root, station.yml
+#      unreadable or missing its archive keys, a required tool missing, no user
+#      to probe as, or (978 only) the lock not had in time or the probe's sandbox
+#      not started
 # It prints its raw evidence.
 #
 # ⛔ It never refuses on free space (PLAN §9m). A full drive skips the probe and
@@ -20,9 +34,12 @@
 #    that if this lets it start. Below archive.min_free_gb it warns.
 #
 # It also repairs, and reports each repair, then carries on (PLAN §9m):
+#   - the drive's top directory, on any run: owner root:root, no write for group
+#     or others, read and enter for all;
 #   - creates a missing beast/ or spool/ (ruled 2026-10-04), so a spare drive
 #     formatted with the label records in the field with no step run;
-#   - group and mode drift under beast/ and spool/;
+#   - group and mode drift under beast/ and spool/ (a 978 run: its own directory,
+#     for this and the line above);
 #   - a torn .part becomes .torn, ⛔ never deleted, and never one that is live
 #     (two guards, below).
 #
@@ -44,8 +61,11 @@ trap 'printf "xx  CHECK FAILED TO RUN: unexpected failure at line %s\n" "$LINENO
 
 STATION=/etc/adsb-receiver/station.yml
 MP=/var/lib/adsb-receiver/archive
-USER_NAME=adsb-receiver
 GROUP_NAME=adsb-operator
+# In /run itself, root's alone to write, and 0600: a file others could open, they could lock.
+LOCK=/run/adsb-archive-preflight.lock
+LOCK_WAIT_S=30   # inside systemd's 90 s for a start, with the checks still to run
+PROBE_MAX_S=30   # a 978 probe's, inside the same 90 s
 
 log()      { printf '==> %s\n' "$*"; }
 warn()     { printf '!!  WARNING: %s\n' "$*" >&2; }
@@ -53,13 +73,215 @@ fixed()    { printf 'fix %s\n' "$*"; }
 cantrun()  { printf 'xx  CHECK FAILED TO RUN: %s\n' "$*" >&2; exit 1; }
 notready() { printf 'xx  NOT READY: %s\n' "$*" >&2; exit 2; }
 
+# on_tree repair|torn: root's work inside DIRS. Their writers can swap a directory in there for a
+# link at any moment, so nothing below MP is reached by its path: each directory is opened from its
+# parent's descriptor and never through a link, and a change is made to the very file or directory
+# whose type and mode were just read. Paths are for the printed lines alone. A failure on one entry
+# is printed, and the rest go on. It crosses into a filesystem mounted inside, as find does.
+#   repair   the group and mode repairs
+#   torn     each .part that no process holds open becomes .torn, and the count is printed
+on_tree() {
+  python3 -I - "$1" "$MP" "$GROUP_NAME" "${DIRS[@]}" <<'PY'
+import ctypes, errno, grp, itertools, os, stat, sys
+
+todo, mp, group = sys.argv[1:4]
+tops = sys.argv[4:]
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# Far over what a writer makes. It bounds the descriptors and memory a planted tree can take.
+MAX_DEPTH = 64
+RENAME_NOREPLACE = 1
+
+def say(out, text):
+    # As bytes: a name need not be valid text.
+    out.buffer.write(os.fsencode(text) + b"\n")
+    out.buffer.flush()
+
+def fixed(text):
+    say(sys.stdout, f"fix {text}")
+
+def warn(text):
+    say(sys.stderr, f"!!  WARNING: {text}")
+
+def because(path, e):
+    say(sys.stderr, f"archive-preflight: {path}: {e.strerror}")
+
+def walk():
+    # Every entry of tops, a directory before what is in it: its parent's descriptor, its name, its
+    # path and its lstat. The descriptor is good until the next entry is asked for.
+    stack = [(os.open(mp, DIRECTORY), mp, iter(tops))]
+    while stack:
+        parent, base, names = stack[-1]
+        name = next(names, None)
+        if name is None:
+            os.close(parent)
+            stack.pop()
+            continue
+        path = f"{base}/{name}"
+        try:
+            st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except OSError as e:
+            because(path, e)
+            continue
+        yield parent, name, path, st
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        if len(stack) > MAX_DEPTH:
+            warn(f"{path} is too deep; what is in it was not looked at")
+            continue
+        try:
+            fd = os.open(name, DIRECTORY, dir_fd=parent)
+        except OSError as e:
+            because(path, e)
+            continue
+        try:
+            inside = os.listdir(fd)
+        except OSError as e:
+            because(path, e)
+            os.close(fd)
+            continue
+        stack.append((fd, path, iter(inside)))
+
+def repair(what, wanted, change):
+    for parent, name, path, st in walk():
+        if not wanted(st):
+            continue
+        fd = -1
+        try:
+            # O_PATH opens no device and waits for no FIFO. Such a descriptor cannot be given to
+            # fchmod or fchown; its name in /proc leads to the same inode, whatever path has now.
+            fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+            st = os.fstat(fd)
+            if wanted(st):    # else it has changed since, into a link perhaps
+                change(f"/proc/self/fd/{fd}", stat.S_IMODE(st.st_mode))
+                fixed(f"{what}: {path}")
+        except OSError as e:
+            because(path, e)
+            warn(f"could not fix ({what}): {path}")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+def repairs():
+    # The group first: the kernel may clear set-ID bits of a file, not of a directory, with it.
+    gid = grp.getgrnam(group).gr_gid
+    link, file, folder = stat.S_ISLNK, stat.S_ISREG, stat.S_ISDIR
+    repair(f"chgrp {group}", lambda st: not link(st.st_mode) and st.st_gid != gid,
+           lambda at, mode: os.chown(at, -1, gid))
+    repair("chmod g+rw", lambda st: file(st.st_mode) and not st.st_mode & 0o040,
+           lambda at, mode: os.chmod(at, mode | 0o060))
+    repair("chmod g+rwx", lambda st: folder(st.st_mode) and st.st_mode & 0o070 != 0o070,
+           lambda at, mode: os.chmod(at, mode | 0o070))
+    repair("chmod -t", lambda st: not link(st.st_mode) and st.st_mode & 0o1000,
+           lambda at, mode: os.chmod(at, mode & ~0o1000))
+
+def open_files():
+    # The paths under mp that any process holds open.
+    held = set()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                held.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
+            except OSError:
+                pass
+    return {path for path in held if path.startswith(f"{mp}/")}
+
+def torn():
+    # renameat2 because no rename in Python's own library refuses to overwrite.
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    held = open_files()
+    count = 0
+    for parent, name, path, st in walk():
+        if not (stat.S_ISREG(st.st_mode) and name.endswith(".part")) \
+                or name.startswith(".archive-preflight-probe."):
+            continue
+        if path in held:
+            say(sys.stdout, f"==> skipping {path}: a process holds it open, so it is not torn")
+            continue
+        # X.torn taken: X.1.torn, X.2.torn, ... Never strand or delete a .part.
+        for i in itertools.count():
+            end = f".{i}.torn" if i else ".torn"
+            new = name[:-len(".part")] + end
+            if renameat2(parent, os.fsencode(name), parent, os.fsencode(new), RENAME_NOREPLACE) == 0:
+                fixed(f"torn: {path} -> {path[:-len('.part')]}{end}")
+                count += 1
+                break
+            code = ctypes.get_errno()
+            if code != errno.EEXIST:
+                because(path, OSError(code, os.strerror(code)))
+                warn(f"could not rename {path}; it is left as it is")
+                break
+    say(sys.stdout, f"==> torn .part files renamed: {count}")
+
+{"repair": repairs, "torn": torn}[todo]()
+PY
+}
+
 # --- Can the check run? -> 1 ---------------------------------------------------
+
+stream=beast
+if (($# > 0)); then
+  [[ $# == 2 && $1 == --stream ]] || cantrun "usage: archive-preflight [--stream beast|uat-air|uat-ground]"
+  stream=$2
+fi
+# DIRS: what this run creates and repairs. WRITER_UNIT: the one that holds a live .part in them.
+case $stream in
+  beast)      DIRS=(beast spool)  USER_NAME=adsb-receiver WRITER_UNIT=adsb-writer.service ;;
+  uat-air)    DIRS=(uat-air)      USER_NAME=adsb-uat      WRITER_UNIT=adsb-uat-writer@air.service ;;
+  uat-ground) DIRS=(uat-ground)   USER_NAME=adsb-uat      WRITER_UNIT=adsb-uat-writer@ground.service ;;
+  *) cantrun "unknown stream '$stream': beast, uat-air or uat-ground" ;;
+esac
+PATHS=("${DIRS[@]/#/$MP/}")
+# PROBE_AS: what starts the probe. ⛔ For 1090 that is runuser and nothing more, so its recording
+# depends on no transient unit.
+#
+# A 978 probe gets the sandbox of its writer (sandbox() in setup/steps/42-uat-writer.sh; a test
+# compares the two), from a transient unit. Any process of adsb-uat can write into the memory of
+# another, on a kernel without Yama, and the probe has the group that may write beast/. So it must not
+# reach more than a writer does, from before it first runs as adsb-uat. The group: adsb-uat is not in
+# it in /etc/group; its unit grants it, and on a drive from another rig, whose adsb-uat has another
+# UID, the group is what lets the writer in.
+# systemd-run needs the system bus, which is there before any unit with the default dependencies
+# starts, and the probe's unit waits for no job of the unit that called this. If this run is killed,
+# the probe's unit ends by itself, at PROBE_MAX_S at the latest unless the drive holds it.
+PROBE_AS=(runuser -u "$USER_NAME" --)
+TOOLS=(python3 blkid findmnt runuser stat find df awk chown chmod mkdir realpath systemctl)
+if [[ $stream != beast ]]; then
+  PROBE_AS=(systemd-run --wait --pipe --quiet --collect
+    --description="archive-preflight's probe of ${PATHS[0]}"
+    -p "User=$USER_NAME" -p "Group=$USER_NAME" -p "SupplementaryGroups=$GROUP_NAME" -p UMask=0007
+    -p "RuntimeMaxSec=$PROBE_MAX_S" -p TimeoutStopSec=5 -p OOMScoreAdjust=500
+    -p NoNewPrivileges=yes -p CapabilityBoundingSet=
+    -p ProtectSystem=strict -p "ReadWritePaths=${PATHS[0]}" -p ProtectHome=yes -p PrivateTmp=yes
+    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
+    -p ProtectControlGroups=yes -p RestrictNamespaces=yes -p RestrictRealtime=yes
+    -p RestrictSUIDSGID=yes -p RemoveIPC=yes -p LockPersonality=yes -p MemoryDenyWriteExecute=yes
+    -p SystemCallArchitectures=native -p SystemCallFilter=@system-service
+    # Not "none", which systemd-run 259 refuses.
+    -p RestrictAddressFamilies=AF_UNIX -p IPAddressDeny=any --)
+  TOOLS+=(systemd-run)
+fi
 
 ((EUID == 0)) || cantrun "run as root"
 cd /
-for t in python3 blkid findmnt runuser stat find df awk chgrp chown chmod mkdir mv sync realpath systemctl; do
+for t in "${TOOLS[@]}"; do
   command -v "$t" >/dev/null || cantrun "$t is not installed"
 done
+
+# Held to the end of this process, on lock_fd. Opened for reading: flock needs no more.
+locked=0
+if (umask 077; : >>"$LOCK") 2>/dev/null && { exec {lock_fd}<"$LOCK"; } 2>/dev/null; then
+  if flock -w "$LOCK_WAIT_S" "$lock_fd"; then locked=1; fi
+fi
+if ((locked == 0)); then
+  [[ $stream == beast ]] || cantrun "could not take $LOCK within $LOCK_WAIT_S s: another archive-preflight is running, or stuck"
+  warn "could not take $LOCK within $LOCK_WAIT_S s: another archive-preflight is running, or stuck. Carrying on without it"
+fi
+
 [[ -r $STATION ]] || cantrun "cannot read $STATION; run setup/steps/05-config.sh"
 
 cfg=$(python3 - "$STATION" <<'PY'
@@ -87,7 +309,7 @@ label='' min_free_gb=''
 { read -r label; read -r min_free_gb; } <<<"$cfg"
 [[ $label =~ ^[A-Za-z0-9_-]{1,16}$ ]] || cantrun "archive.label '$label' is not 1-16 letters, digits, '-' or '_'"
 [[ $min_free_gb =~ ^[0-9]+([.][0-9]+)?$ ]] || cantrun "archive.min_free_gb '$min_free_gb' is not a number"
-getent passwd "$USER_NAME" >/dev/null || cantrun "no user $USER_NAME to probe as; run setup/steps/05-config.sh"
+getent passwd "$USER_NAME" >/dev/null || cantrun "no user $USER_NAME to probe as; run the setup step that creates it (05-config.sh for adsb-receiver)"
 getent group "$GROUP_NAME" >/dev/null || cantrun "no group $GROUP_NAME; run setup/steps/05-config.sh"
 log "station.yml: archive.label $label, archive.min_free_gb $min_free_gb"
 
@@ -116,12 +338,31 @@ read -r src mfstype opts <<<"$fm"
 [[ ,$opts, == *,rw,* ]] || notready "$MP is mounted read-only; errors=remount-ro may have tripped. Check dmesg, then fsck the drive"
 # --- Repairs, before the probe: report each, then carry on ----------------------
 
+# The top directory, as mkfs.ext4 makes it: root's, no one else's to write, and open to all to read and
+# enter. On a drive prepared by hand it may not be. Writable, another account could swap an entry of
+# it under the commands below, which go by path; closed, the writers could not reach DIRS, where every
+# account but root works (to enter is enough for that; read as well is mkfs's own 0755). The owner
+# first, and the mode read only then, since until then the owner could still change it. ⛔ Repaired, not refused: a spare drive has to record.
+owner=$(stat -c '%u:%g' -- "$MP") || notready "could not read the owner of $MP (check dmesg)"
+if [[ $owner != 0:0 ]]; then
+  chown 0:0 -- "$MP" || notready "$MP is not root's, and could not be given to root (check dmesg)"
+  fixed "chown root:root: $MP (was $owner)"
+fi
+mode=$(stat -c '%a' -- "$MP") || notready "could not read the mode of $MP (check dmesg)"
+if (((8#$mode & 8#077) != 8#055)); then
+  chmod go-w,a+rx -- "$MP" \
+    || notready "$MP has mode $mode, not read and enter alone for group and others, and could not be repaired (check dmesg)"
+  fixed "chmod go-w,a+rx: $MP (was $mode)"
+fi
+
+# DIRS are beast/ and spool/, or a 978 run's one directory.
 # A missing beast/ or spool/ is created (ruled 2026-10-04): a spare drive,
 # formatted by hand with the label, then records with no step run.
 # ⛔ Never a symlink: -d, chown and chmod follow one, and the writer would then
 #    record wherever it points. The drive comes from outside the rig, so this is
-#    "not ready" (2), not a repair.
-for d in beast spool; do
+#    "not ready" (2), not a repair. By path, unlike the work inside them: the top directory is
+#    root's alone by now, so no writer can swap an entry of it.
+for d in "${DIRS[@]}"; do
   [[ ! -L $MP/$d ]] \
     || notready "$MP/$d is a symbolic link, not a directory on the drive; the writer would record wherever it points. Look at it (ls -l $MP), remove the link (sudo rm $MP/$d), and run this again"
   if [[ ! -d $MP/$d ]]; then
@@ -134,29 +375,20 @@ done
 # Group and modes (ruled 2026-10-04): the pull reads and deletes as a member of
 # adsb-operator, so anything the group cannot reach would pile up. Before the
 # probe, so a beast/ that has drifted is fixed rather than refused.
-repair() {
-  local what=$1; shift
-  local f
-  while IFS= read -r -d '' f; do
-    if "$@" "$f"; then fixed "$what: $f"; else warn "could not fix ($what): $f"; fi
-  done
-}
-repair "chgrp $GROUP_NAME" chgrp -h "$GROUP_NAME" \
-  < <(find "$MP/beast" "$MP/spool" ! -type l ! -group "$GROUP_NAME" -print0)
-repair "chmod g+rw" chmod g+rw < <(find "$MP/beast" "$MP/spool" -type f ! -perm -g=r -print0)
-repair "chmod g+rwx" chmod g+rwx < <(find "$MP/beast" "$MP/spool" -type d ! -perm -g=rwx -print0)
-repair "chmod -t" chmod -t < <(find "$MP/beast" "$MP/spool" ! -type l -perm -1000 -print0)
+on_tree repair || warn "the group and mode repairs did not finish"
 
 # The probe's own files. Named .part, so the pull's *.part exclude skips one; a
 # power cut mid-probe leaves one behind. They are this script's own, so deleting
-# them is allowed. One whose PID is still alive belongs to a concurrent run.
-probe_re='/\.archive-preflight-probe\.([0-9]+)\.part$'
+# them is allowed. One whose PID is still alive belongs to a concurrent run; only a regular file
+# can be one. Anything else with such a name but a directory, a planted link say, goes too: rm
+# removes the link itself. Names from before the random part (<PID>.part) match as well.
+probe_re='/\.archive-preflight-probe\.([0-9]+)\.([0-9a-f]+\.)?part$'
 while IFS= read -r -d '' f; do
-  if [[ $f =~ $probe_re ]] && [[ -d /proc/${BASH_REMATCH[1]} ]]; then
+  if [[ ! -L $f && -f $f && $f =~ $probe_re ]] && [[ -d /proc/${BASH_REMATCH[1]} ]]; then
     continue
   fi
   if rm -f -- "$f"; then fixed "deleted a stale probe file: $f"; else warn "could not delete $f"; fi
-done < <(find "$MP/beast" "$MP/spool" -maxdepth 1 -type f -name '.archive-preflight-probe.*' -print0)
+done < <(find "${PATHS[@]}" -maxdepth 1 ! -type d -name '.archive-preflight-probe.*' -print0)
 
 # A .part found here is torn (PLAN §9m storage contract): renamed .torn, never
 # deleted, so the pull (which skips *.part) can move it. Both beast/ and spool/:
@@ -166,40 +398,20 @@ done < <(find "$MP/beast" "$MP/spool" -maxdepth 1 -type f -name '.archive-prefli
 #
 # Two guards keep a live file from being torn, for instance by a hand-run verify
 # while recording:
-#   1. if adsb-writer.service is active, no .part is renamed at all. Only
+#   1. if the stream's writer unit (WRITER_UNIT) is active, no .part is renamed at all. Only
 #      "active": the writer's own ExecStartPre= run of this script sees
 #      "activating", and that boot-time run is the one that should rename.
 #   2. a .part that any process holds open (a scan of /proc/*/fd) is skipped.
 # ⚠️ Together they still assume the writer either holds its .part open or runs
-#    as adsb-writer.service. The storage contract does not state that yet
+#    as that unit. The storage contract does not state that yet
 #    (PLAN §9m); the writer's design must.
-writer_state=$(systemctl show -p ActiveState --value adsb-writer.service 2>/dev/null) || true
-open_files=$(find /proc/[0-9]*/fd -maxdepth 1 -type l -lname "$MP/*" -printf '%l\n' 2>/dev/null | sort -u) || true
-torn=0
+writer_state=$(systemctl show -p ActiveState --value "$WRITER_UNIT" 2>/dev/null) || true
 if [[ $writer_state == active ]]; then
-  log "adsb-writer.service is active: no .part is renamed this run, since one is the writer's open file"
+  log "$WRITER_UNIT is active: no .part is renamed this run, since one is the writer's open file"
+  log "torn .part files renamed: 0"
 else
-  while IFS= read -r -d '' f; do
-    if [[ -n $open_files ]] && grep -Fxq -- "$f" <<<"$open_files"; then
-      log "skipping $f: a process holds it open, so it is not torn"
-      continue
-    fi
-    # X.torn taken: X.1.torn, X.2.torn, ... ⛔ Never strand or delete a .part.
-    target=${f%.part}.torn
-    i=0
-    while [[ -e $target ]]; do
-      i=$((i + 1))
-      target=${f%.part}.$i.torn
-    done
-    if mv -n -- "$f" "$target" && [[ ! -e $f && -e $target ]]; then
-      fixed "torn: $f -> $target"
-      torn=$((torn + 1))
-    else
-      warn "could not rename $f; it is left as it is"
-    fi
-  done < <(find "$MP/beast" "$MP/spool" -type f -name '*.part' ! -name '.archive-preflight-probe.*' -print0)
+  on_tree torn || warn "the renaming of torn .part files did not finish"
 fi
-log "torn .part files renamed: $torn"
 
 # --- Free space, and the probe ----------------------------------------------------
 
@@ -227,21 +439,50 @@ else
   # A write, fsync, read and delete, as the user that will write. ℹ️ The read
   # comes back from the page cache, so it proves the path and the permissions,
   # not the medium.
-  probe=$MP/beast/.archive-preflight-probe.$$.part
+  # ⛔ Never through a link, and never onto a file that is there. The file is created exclusively,
+  #    under a name that cannot be guessed, and used by that one descriptor, never opened again by its
+  #    path. A 978 probe's sandbox keeps it out of beast/ as well.
+  probe=${PATHS[0]}/.archive-preflight-probe.$$.$(printf '%08x%08x' "$SRANDOM" "$SRANDOM").part
   token="archive-preflight $$ $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   log "probe: write, fsync, read, delete $probe as $USER_NAME"
-  perr=''
-  # shellcheck disable=SC2016  # $1 and $2 expand in the inner sh, on purpose
-  if ! perr=$(runuser -u "$USER_NAME" -- sh -c '
-      printf "%s" "$2" > "$1" && sync "$1" && [ "$(cat "$1")" = "$2" ] && rm -f "$1"
-    ' sh "$probe" "$token" 2>&1); then
+  perr='' prc=0
+  # The text for a full drive is the program's own, so the match below does not hang on a locale. Its
+  # first line tells a probe that failed from one that never ran.
+  perr=$("${PROBE_AS[@]}" python3 -I - "$probe" "$token" 2>&1 <<'PY'
+import errno, os, sys
+print("probe: started", file=sys.stderr, flush=True)
+folder, name = os.path.split(sys.argv[1])
+token = os.fsencode(sys.argv[2])
+step = "open the directory"
+try:
+    where = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    step = "create"
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=where)
+    step = "write"
+    left = token
+    while left:
+        left = left[os.write(fd, left):]
+    step = "fsync"
+    os.fsync(fd)
+    step = "read"
+    if os.pread(fd, len(token) + 1, 0) != token:
+        sys.exit("probe: read: not what was written")
+    step = "delete"
+    os.unlink(name, dir_fd=where)
+except OSError as e:
+    sys.exit(f"probe: {step}: " + ("No space left on device" if e.errno == errno.ENOSPC else str(e)))
+PY
+  ) || prc=$?
+  if ((prc != 0)); then
     rm -f -- "$probe" || true
     printf '%s\n' "$perr"
-    if [[ $perr == *"No space left on device"* ]]; then
+    if [[ $stream != beast && $perr != *"probe: started"* ]]; then
+      cantrun "the probe's sandbox did not start, so the drive was not tried (systemd-run exited $prc; see above, and journalctl -b -n 50)"
+    elif [[ $perr == *"No space left on device"* ]]; then
       full_drive "the probe got ENOSPC"
       log "probe: failed only for space; not refusing"
     else
-      notready "the probe failed as $USER_NAME in $MP/beast (read-only, or an I/O error: check dmesg)"
+      notready "the probe failed as $USER_NAME in ${PATHS[0]} (read-only, an I/O error, or stuck: check dmesg)"
     fi
   else
     log "probe: ok"

@@ -32,17 +32,34 @@
 #   - the journal, by the trusted _SYSTEMD_UNIT field only: adsb-home-update.service's
 #     "ADSB-HOME-UPDATE <decision>:" lines and adsb-update.service's "ADSB-UPDATE-SKIPPED rewind:".
 #     Only the decision word is taken, and only if it is one this program knows.
+#   - with --uat only (978, below): the two 978 writers' writer.json, skyaware978's aircraft.json,
+#     and systemctl's LoadState of the two writers' units.
 #   - for a reboot notice, the end of the previous boot's journal (that boot's id is in the state):
 #     a clean shutdown left PID 1's "Reached target" line for a shutdown target, or journald's own
 #     "Journal stopped" (_TRANSPORT=driver) as the boot's last entry. ⚠️ Belief, from systemd's
 #     sources and common journals, not seen on the Pi: that one of those two ends every clean boot.
 #
-# ⛔ It never opens station.yml (the position file): step 75 renders the two values it needs into
-#    the unit's command line.
+# ⛔ It never opens station.yml (the position file): step 75 renders the values it needs into the
+#    unit's command line.
 # ⛔ A URL is never in argv, the environment, the state, status.json or any log line. Exceptions are
 #    logged by class name and HTTP status only. Redirects are refused and proxy variables ignored.
 #    Discord gets allowed_mentions empty and content under 2000 characters. What it sends is only
 #    enumerated words, numbers, 12-character SHAs, the hostname and times.
+#
+# 978 (--uat; PLAN's "978 UAT", "The health alert"). Step 75 passes --uat when station.yml's
+# dongles.uat is usable, judged there by setup/lib.sh as step 12 judges it, so there is no second copy
+# of that rule here. Without --uat nothing about 978 is read, judged or said. With it, two alerts and
+# a line in the daily post:
+#   - "978 not recording": either 978 writer's status is stale, missing, unreadable or not connected
+#     for 30 min. One alert for both streams, naming each that is affected. A stream with no status
+#     file whose unit systemd does not know (step 42 has not set it up) is not judged; the daily post
+#     says "not set up". The 978 writers record through the maintenance window, so no window suspends
+#     this alert.
+#   - "978 map not decoding": the air writer's message_lines_total rises while skyaware978's decoded
+#     count stands still (stuck), or while its file is missing or old (not writing). Never judged, nor
+#     left open, while "978 not recording" holds. Report only: a restart would erase the evidence.
+#   aircraft.json comes from a program that parses radio anyone nearby can send: its read is capped,
+#   two numbers are taken from it, each checked, and nothing from it is sent.
 #
 # The state (/var/lib/adsb-health/state.json, the unit's StateDirectory=): per alert, whether it
 # is open, whether Discord was told (announced, changed only on an HTTP 2xx, so an outage needs no
@@ -68,13 +85,21 @@ import urllib.error
 import urllib.request
 
 SCHEMA = 1
-ADDED_KEYS = ("fetch_failed", "fetch_failed_night")  # added within schema 1: load_state defaults them
+ADDED_KEYS = ("fetch_failed", "fetch_failed_night", "uat")  # added within schema 1: load_state defaults them
 STATE_PATH = "/var/lib/adsb-health/state.json"
 SECRETS_PATH = "/etc/adsb-receiver/health.secrets"
 CRED_NAME = "health.secrets"
 WRITER_JSON = "/var/lib/adsb-receiver/writer/writer.json"
 STATUS_JSON = "/var/lib/adsb-receiver/status.json"
 ARCHIVE = "/var/lib/adsb-receiver/archive"
+
+# 978: stream -> (its name in the writer's status, that status file, the unit that writes it).
+UAT_STREAMS = {
+    "air": ("uat-air", "/var/lib/adsb-receiver/uat-air-writer/writer.json", "adsb-uat-writer@air.service"),
+    "ground": ("uat-ground", "/var/lib/adsb-receiver/uat-ground-writer/writer.json",
+               "adsb-uat-writer@ground.service"),
+}
+UAT_MAP_JSON = "/run/skyaware978/aircraft.json"
 
 WRITER_UNIT = "adsb-writer.service"
 WINDOW_UNITS = ("adsb-maintenance-window.service", "adsb-pull-window.service")
@@ -97,17 +122,22 @@ DISCORD_FAIL_S = 3600     # an hour of refused posts turns the ping to /fail
 NET_TIMEOUT_S = 10
 CMD_TIMEOUT_S = 30
 JOURNAL_FALLBACK_S = 26 * 3600
-# The sum of the per-call timeouts in a timer run: systemctl show for each of STATE_UNITS, up to
+# The sum of the per-call timeouts in a timer run: systemctl show for each of STATE_UNITS, one more
+# for both 978 units together (uat_units: a call each would take the sum past step 75's timeout), up to
 # three journalctl calls (the cursor read, its 26 h fallback, the previous boot's end) and the two
 # posts. Step 75's TimeoutStartSec= must exceed it (tests/test_adsb_health.py checks), or systemd
 # could kill a run between a post Discord took and the save that records it. ⚠️ Not a hard bound:
 # urlopen's timeout limits each socket operation, not a whole post, and the DNS lookup is outside
 # it. A run past TimeoutStartSec= costs at most one repeated post, since deliver() commits only
 # after the post and saves after that.
-RUN_BOUND_S = len(STATE_UNITS) * CMD_TIMEOUT_S + 3 * CMD_TIMEOUT_S + 2 * NET_TIMEOUT_S
+RUN_BOUND_S = (len(STATE_UNITS) + 1) * CMD_TIMEOUT_S + 3 * CMD_TIMEOUT_S + 2 * NET_TIMEOUT_S
 CLOCK_GAP_S = 900         # fresh clock readings further apart than this do not make one stretch
 MAX_CONTENT = 1900
 MAX_FILE = 256 * 1024
+UAT_ALERT_S = 30 * 60      # both 978 alerts: how long the fault has to last
+UAT_STUCK_LINES = 200     # and, for a stuck map, how many air lines have to arrive in that time
+UAT_MAP_MAX = 1024 * 1024  # aircraft.json grows with the traffic; a larger one is not judged
+COUNT_MAX = 1 << 53       # a larger count is refused
 GIB = 1 << 30
 
 # The opener's decision words (bin/adsb-home-update's header). A held night: an update waiting
@@ -152,6 +182,13 @@ LABELS = {
     "held_nights": "update held 3 nights in a row",
     "fetch_failed": "update fetch failed 3 nights in a row",
 }
+
+# With --uat only. "978 not recording" comes first: step() judges the map after it.
+UAT_LABELS = {
+    "uat_not_recording": "978 not recording",
+    "uat_map": "978 map not decoding",
+}
+ALL_LABELS = {**LABELS, **UAT_LABELS}
 
 DISCORD_RE = re.compile(r"https://(?:discord\.com|discordapp\.com)/api/webhooks/[0-9]{5,30}/[A-Za-z0-9_-]{20,128}")
 PING_RE = re.compile(r"https://hc-ping\.com/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -223,15 +260,40 @@ def read_bytes(path, cap=MAX_FILE):
             os.close(fd)
 
 
-def read_json(path):
-    data = read_bytes(path)
+def read_json(path, cap=MAX_FILE):
+    data = read_bytes(path, cap)
     if data is None:
         return None
     try:
         obj = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: a file of nothing but brackets
         return None
     return obj if isinstance(obj, dict) else None
+
+
+def read_judged(path, cap=MAX_FILE):
+    """(object, "ok"), or (None, why): "absent" (no such file), "denied (...)" (it cannot be opened)
+    or "unusable" (oversized, not a regular file, or not a JSON object)."""
+    obj = read_json(path, cap)
+    if obj is not None:
+        return obj, "ok"
+    try:
+        os.close(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+    except FileNotFoundError:
+        return None, "absent"
+    except OSError as e:
+        return None, f"denied ({err_name(e)})"
+    return None, "unusable"
+
+
+def count(v):
+    """v if it is a plausible count, else None. type(), not isinstance(): True is an int."""
+    return v if type(v) is int and 0 <= v <= COUNT_MAX else None
+
+
+def epoch(v):
+    """v if it is a plausible time in seconds, else None. NaN fails the comparison."""
+    return v if type(v) in (int, float) and 0 < v < 1e11 else None
 
 
 def secrets_file():
@@ -313,6 +375,23 @@ def active_state(unit):
     elif not out.strip():
         print(f"{where} printed no state", file=sys.stderr)
     return out.strip() if rc == 0 else None
+
+
+def uat_units():
+    """{unit: LoadState} of the two 978 writers' units, from one systemctl call (RUN_BOUND_S), or None
+    when it fails or leaves one out, which writes one line to stderr as active_state() does."""
+    units = [u for _, _, u in UAT_STREAMS.values()]
+    rc, out, err = run_cmd_err(["systemctl", "show", "-p", "Id", "-p", "LoadState", *units])
+    found = {}
+    for block in out.split("\n\n") if rc == 0 else ():
+        props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if props.get("Id") in units and props.get("LoadState"):
+            found[props["Id"]] = props["LoadState"]
+    if len(found) == len(units):
+        return found
+    print(f"adsb-health: systemctl show of the 978 units gave no answer (exit {rc})"
+          + (f": {err}" if err else ""), file=sys.stderr)
+    return None
 
 
 def parse_iso(v):
@@ -456,6 +535,58 @@ def gather(now, archive=ARCHIVE):
     }
 
 
+def gather_uat(now):
+    """The 978 inputs, reduced to checked values: {"air"|"ground": uat_stream()'s, "map": uat_map()'s,
+    "units": uat_units()'s}."""
+    units = uat_units()
+    u = {"units": units}
+    for s, (name, path, unit) in UAT_STREAMS.items():
+        w, read = read_judged(path)
+        u[s] = uat_stream(name, w, read, now, (units or {}).get(unit))
+    u["map"] = uat_map(*read_judged(UAT_MAP_JSON, UAT_MAP_MAX), now)
+    return u
+
+
+def uat_stream(name, w, read, now, load):
+    """One 978 writer's status: {"read", "bad", "why", "lines", "started", "pid"}. bad is True, False,
+    or None (not judged: no status, and systemd knows no such unit). why is a fixed phrase. lines,
+    started and pid are None unless the writer is recording and all three are sound."""
+    r = {"read": read, "bad": True, "why": "", "lines": None, "started": None, "pid": None}
+    if w is None:
+        if read == "absent" and load == "not-found":
+            r["bad"], r["why"] = None, "not set up"
+        else:
+            r["why"] = "no status file" if read == "absent" else "status not readable"
+        return r
+    t = parse_iso(w.get("updated_at"))
+    if w.get("stream") != name or t is None:
+        r["why"] = "status not readable"
+    elif abs(now - t) > STALE_S:
+        r["why"] = "status not updated"
+    elif w.get("state") != "recording" or w.get("connected") is not True:
+        r["why"] = "not connected"
+    else:
+        r["bad"], r["why"] = False, "recording"
+        vals = count(w.get("message_lines_total")), epoch(parse_iso(w.get("started_at"))), count(w.get("pid"))
+        if None not in vals:
+            r["lines"], r["started"], r["pid"] = vals
+    return r
+
+
+def uat_map(m, read, now):
+    """skyaware978's file: {"read", "file", "messages"}. file is "fresh", "old", "missing" or
+    "unusable" (no judgment: it cannot be read, is oversized or malformed, or is dated ahead)."""
+    r = {"read": read, "file": "missing" if read == "absent" else "unusable", "messages": None}
+    if m is None:
+        return r
+    n, t = count(m.get("messages")), epoch(m.get("now"))
+    if n is None or t is None or t - now > STALE_S:
+        r["read"] = "unusable"
+        return r
+    r["file"], r["messages"] = ("old" if now - t > STALE_S else "fresh"), n
+    return r
+
+
 DRY_RUN_UNREADABLE = 3   # --dry-run's exit when an input it must read cannot be read
 
 
@@ -585,6 +716,18 @@ def dry_run_inputs(obs, events_ok):
     ]
 
 
+def uat_dry_run_inputs(u):
+    """dry_run_inputs for 978. Only what the timer's runs could never read is UNREADABLE, which fails
+    step 75's verify and so rolls an update back. A file that opens and cannot be used is "unusable", a
+    warning there: what is in aircraft.json depends on what the radio heard."""
+    out = []
+    for name, read in [(f"{UAT_STREAMS[s][0]}-writer/writer.json", u[s]["read"]) for s in UAT_STREAMS] \
+            + [("skyaware978/aircraft.json", u["map"]["read"])]:
+        out.append((name, f"UNREADABLE ({read})" if read.startswith("denied") else read))
+    out.append(("systemctl for 978", "ok" if u["units"] else "UNREADABLE (no LoadState for the 978 units)"))
+    return out
+
+
 # --- the state machine --------------------------------------------------------------------
 
 def new_state():
@@ -592,13 +735,104 @@ def new_state():
             "cursor": None, "journal_ts": 0, "journal": {"clock_not_ready": False, "rewind": False},
             "held": 0, "held_night": None, "clock": {"word": None, "since": None, "seen": None},
             "fetch_failed": 0, "fetch_failed_night": None,
-            "levels": {}, "unsent": [],
+            "levels": {}, "unsent": [], "uat": None,
             "start_pending": False, "discord_fail_since": None, "warned": None}
 
 
 def new_level():
     return {"open": False, "announced": False, "since": None, "first_bad": None, "bad": 0, "ok": 0,
             "entries": [], "flap": False, "flap_said": False, "detail": ""}
+
+
+def new_uat():
+    """state["uat"]: None without --uat. Its levels are not in state["levels"], where a tree from before
+    978, after a rollback, would count an open one towards /fail and never close it.
+    since, seen: when the present outage of either stream was first and last read. map: the stuck
+    baseline. down: the baseline of "not writing". stuck: whether the map alert was raised as stuck,
+    rather than as not writing; meaningful only while it is open."""
+    return {"levels": {}, "since": None, "seen": None, "map": None, "down": None, "stuck": False}
+
+
+def uat_not_recording(s, u, now, is_open):
+    """True, False, or None (neither stream is set up). s is state["uat"]."""
+    bad = [u[k]["bad"] for k in UAT_STREAMS]
+    if True not in bad:
+        s["since"] = s["seen"] = None
+        return False if False in bad else None
+    # A gap in the readings (the rig was off) starts the stretch again, as for the clock.
+    if s["since"] is None or not 0 <= now - s["seen"] <= CLOCK_GAP_S:
+        s["since"] = now
+    s["seen"] = now
+    return is_open or now - s["since"] >= UAT_ALERT_S
+
+
+def uat_baseline(b, air, now):
+    """Whether baseline b still stands: the same air writer process, its count not lower, and no gap in
+    the readings. Marks it read now."""
+    if b is None or [air["started"], air["pid"]] != b["proc"] or air["lines"] < b["lines"] \
+            or not 0 <= now - b["seen"] <= CLOCK_GAP_S:
+        return False
+    b["seen"] = now
+    return True
+
+
+def uat_map_fault(s, u, now, is_open):
+    """True, False, or None (no judgment). An open alert closes only on evidence that its fault is over:
+    messages rose, or, for one raised as not writing, a file that was missing or old is written again.
+    messages falling, or the file coming back under an alert raised as stuck, says only that
+    skyaware978 restarted: the baseline starts again and the alert stays open until the next rise. So
+    does a baseline lost for any other reason (the air writer restarted, a gap)."""
+    air, m = u["air"], u["map"]
+    if air["lines"] is None or m["file"] == "unusable":
+        return None
+    fresh = {"lines": air["lines"], "proc": [air["started"], air["pid"]], "at": now, "seen": now}
+    if m["file"] != "fresh":
+        s["map"] = None
+        if not uat_baseline(s["down"], air, now):
+            s["down"] = fresh
+        b = s["down"]
+        if air["lines"] > b["lines"] and now - b["at"] >= UAT_ALERT_S:
+            if not is_open:
+                s["stuck"] = False
+            return True
+        return None if is_open else False
+    back, s["down"] = s["down"] is not None, None
+    b = s["map"]
+    changed = back or (b is not None and m["messages"] != b["messages"])
+    # moved: this baseline began with evidence that closes an open alert. A state saved without "stuck"
+    # does not say how its alert was raised, so that one waits for a rise.
+    moved = (b is not None and m["messages"] > b["messages"]) \
+        or (back and not (is_open and s.get("stuck", True)))
+    if not uat_baseline(b, air, now) or changed:
+        b = s["map"] = {**fresh, "messages": m["messages"], "moved": moved}
+    if air["lines"] - b["lines"] >= UAT_STUCK_LINES and now - b["at"] >= UAT_ALERT_S:
+        if not is_open:
+            s["stuck"] = True
+        return True
+    return None if is_open and not b["moved"] else False
+
+
+def uat_detail(key, s, u):
+    """The alert's own words: fixed phrases and checked numbers only."""
+    if key == "uat_not_recording":
+        return "; ".join(f"{k}: {u[k]['why']}" for k in UAT_STREAMS if u[k]["bad"])
+    fix = "The recording is not affected. To fix: `sudo systemctl restart skyaware978`"
+    if s["down"]:
+        return f"skyaware978 is not writing its file. {fix}"
+    n = f"{u['air']['lines'] - s['map']['lines']} messages arrived and " if s["map"] and u["air"]["lines"] is not None else ""
+    return f"stuck: {n}none was decoded. {fix}. If that does not clear it, check the rig's clock"
+
+
+def uat_daily(u, map_open):
+    """The daily post's 978 line."""
+    parts = []
+    for k in UAT_STREAMS:
+        x = u[k]
+        parts.append(f"{k} {x['why']}" + (f" ({x['lines']} messages since {stamp(x['started'])})"
+                                          if x["lines"] is not None else ""))
+    f = {"fresh": "file current", "old": "file not updated", "missing": "file missing",
+         "unusable": "file not readable"}[u["map"]["file"]]
+    return f"978: {'; '.join(parts)}; map {'not decoding' if map_open else f}"
 
 
 def writer_down(obs, now):
@@ -705,14 +939,15 @@ def apply_events(state, events, localtime=time.localtime):
             j["rewind"] = True
 
 
-def debounce(state, key, lv, raw, now):
+def debounce(state, key, lv, raw, now, begun=None):
+    """begun: when the fault began, if that is known to be before raw first turned True."""
     if raw is None:
         return
     if raw:
         lv["ok"] = 0
         lv["bad"] += 1
         if lv["bad"] == 1:
-            lv["first_bad"] = now
+            lv["first_bad"] = now if begun is None else begun
         if not lv["open"] and lv["bad"] >= ENTER_RUNS:
             lv["open"], lv["since"] = True, lv["first_bad"]
             lv["entries"] = [t for t in lv["entries"] if now - t < FLAP_WINDOW_S] + [now]
@@ -744,6 +979,32 @@ def detail(key, obs):
     return ""
 
 
+def step_uat(state, u, now):
+    """The 978 half of step(): judges and debounces both alerts into state["uat"]; returns raw."""
+    if not isinstance(state["uat"], dict):
+        state["uat"] = new_uat()
+    s = state["uat"]
+    levels = s["levels"]
+    rec, mp = (levels.setdefault(k, new_level()) for k in UAT_LABELS)
+    raw = {"uat_not_recording": uat_not_recording(s, u, now, rec["open"]), "uat_map": None}
+    debounce(state, "uat_not_recording", rec, raw["uat_not_recording"], now, s["since"])
+    if raw["uat_not_recording"] or rec["open"]:
+        # The two are never both open (PLAN). An open map alert is withdrawn without a "Back to
+        # normal", which would be false; it is judged afresh once 978 records again.
+        mp.update(open=False, announced=False, bad=0, ok=0)
+        s["map"] = s["down"] = None
+    else:
+        raw["uat_map"] = uat_map_fault(s, u, now, mp["open"])
+        b = s["down"] or s["map"]
+        debounce(state, "uat_map", mp, raw["uat_map"], now, b and b["at"])
+    for key, lv in levels.items():
+        if lv["open"] and not lv["announced"] and (raw[key] or not lv["detail"]):
+            lv["detail"] = uat_detail(key, s, u)
+        elif not lv["open"]:
+            lv["detail"] = ""
+    return raw
+
+
 def step(state, obs, now, cfg, fresh):
     """One run's decisions. Mutates state; returns (lines, commits, raw, open keys). A commit is
     applied only once Discord took the post (HTTP 2xx)."""
@@ -762,9 +1023,17 @@ def step(state, obs, now, cfg, fresh):
             debounce(state, key, lv, raw[key], now)
         if lv["open"] and not lv["announced"]:
             lv["detail"] = detail(key, obs)
+    labels, u = LABELS, obs.get("uat")
+    if u:
+        raw.update(step_uat(state, u, now))
+        labels, levels = ALL_LABELS, {**levels, **state["uat"]["levels"]}
+    else:
+        # dongles.uat was set and no longer is: nothing more is said about 978.
+        state["uat"] = None
+        state["unsent"] = [x for x in state["unsent"] if x[0] not in UAT_LABELS]
     lines, commits = [], []
     applied = sha12((obs["status"] or {}).get("applied_rev"))
-    open_keys = [k for k in LABELS if levels[k]["open"]]
+    open_keys = [k for k in labels if levels[k]["open"]]
 
     if fresh:
         state["boot_id"] = obs["boot_id"]
@@ -772,7 +1041,7 @@ def step(state, obs, now, cfg, fresh):
         state["start_pending"] = True
     if state["start_pending"]:
         lines.append(f"Health sender started, running {applied or '?'}; {len(open_keys)} open"
-                     + (": " + "; ".join(LABELS[k] for k in open_keys) if open_keys else ""))
+                     + (": " + "; ".join(labels[k] for k in open_keys) if open_keys else ""))
         commits.append(lambda: state.__setitem__("start_pending", False))
 
     if not fresh and obs["boot_id"] and state["boot_id"] != obs["boot_id"]:
@@ -790,31 +1059,31 @@ def step(state, obs, now, cfg, fresh):
             lines.append(f"Update applied: now running {applied}")
             commits.append(lambda: state.__setitem__("applied_announced", applied))
 
-    for key in LABELS:
+    for key in labels:
         lv = levels[key]
         if lv["flap"]:
             if not lv["flap_said"]:
-                lines.append(f"FLAPPING: {LABELS[key]} opened {FLAP_ENTRIES} times in 24 h; quiet until the daily post")
+                lines.append(f"FLAPPING: {labels[key]} opened {FLAP_ENTRIES} times in 24 h; quiet until the daily post")
                 commits.append(lambda lv=lv: lv.__setitem__("flap_said", True))
             continue
         if lv["open"] and not lv["announced"]:
             d = f" ({lv['detail']})" if lv["detail"] else ""
-            lines.append(f"ALERT: {LABELS[key]}{d}, since {stamp(lv['since'])}")
+            lines.append(f"ALERT: {labels[key]}{d}, since {stamp(lv['since'])}")
             commits.append(lambda lv=lv: lv.__setitem__("announced", True))
         elif not lv["open"] and lv["announced"]:
-            lines.append(f"Back to normal: {LABELS[key]}, lasted {duration(now - (lv['since'] or now))}")
+            lines.append(f"Back to normal: {labels[key]}, lasted {duration(now - (lv['since'] or now))}")
             commits.append(lambda lv=lv: lv.__setitem__("announced", False))
 
     if state["unsent"]:
         for key, a, b in state["unsent"]:
-            lines.append(f"Was alerting: {LABELS.get(key, '?')} from {stamp(a)} to {stamp(b)}, cleared before it could be sent")
+            lines.append(f"Was alerting: {labels.get(key, '?')} from {stamp(a)} to {stamp(b)}, cleared before it could be sent")
         commits.append(lambda: state.__setitem__("unsent", []))
 
     lt = localtime(now)
     today = time.strftime("%Y-%m-%d", lt)
     if lt.tm_hour >= DAILY_HOUR and state["daily_date"] != today:
         if open_keys:
-            s = f"Daily status, running {applied or '?'}: {len(open_keys)} open: " + "; ".join(LABELS[k] for k in open_keys)
+            s = f"Daily status, running {applied or '?'}: {len(open_keys)} open: " + "; ".join(labels[k] for k in open_keys)
         else:
             s = f"Daily status, running {applied or '?'}: all clear"
         if cfg["coarse_is_normal"] and state["clock"]["word"] == "COARSE":
@@ -822,6 +1091,8 @@ def step(state, obs, now, cfg, fresh):
         if state["held"]:
             s += f"; update held {state['held']} night(s) in a row"
         lines.append(s)
+        if u:
+            lines.append(uat_daily(u, levels["uat_map"]["open"]))
 
         def daily():
             state["daily_date"] = today
@@ -841,7 +1112,8 @@ def content(host, lines):
 
 
 def ping_fails(state, now):
-    if any(lv["open"] for lv in state["levels"].values()):
+    uat = (state.get("uat") or {}).get("levels", {})
+    if any(lv["open"] for lv in (*state["levels"].values(), *uat.values())):
         return True
     f = state.get("discord_fail_since")
     return f is not None and now - f >= DISCORD_FAIL_S
@@ -982,6 +1254,8 @@ def run(args):
     else:
         state, fresh = load_state(args.state)
     obs = gather(now)
+    if args.uat:
+        obs["uat"] = gather_uat(now)
     if not fresh and obs["boot_id"] and state["boot_id"] != obs["boot_id"]:
         obs["prev_clean"] = prev_boot_clean(state["boot_id"])
     obs["events"], cursor, newest, events_ok = journal_events(state["cursor"], state["journal_ts"], now)
@@ -998,7 +1272,7 @@ def run(args):
     if args.dry_run:
         for key, _ in URL_KEYS:
             print(f"url {key}: {notes[key]}")
-        for key in LABELS:
+        for key in raw:
             v = raw[key]
             # Not a verdict: it is from this run's 26 h of journal and an empty state, without the
             # counts a timer's run carries over.
@@ -1012,7 +1286,11 @@ def run(args):
         print(f"journal: {len(obs['events'])} tagged line(s) in the last 26 h; the dry run opens no "
               "state, so the held-night and fetch-failed counts are not shown")
         failed = 0
-        for name, verdict in dry_run_inputs(obs, events_ok):
+        inputs = dry_run_inputs(obs, events_ok)
+        if args.uat:
+            print(uat_daily(obs["uat"], False))
+            inputs += uat_dry_run_inputs(obs["uat"])
+        for name, verdict in inputs:
             print(f"input {name}: {verdict}")
             failed += verdict.startswith("UNREADABLE")
         for name, (line, ok) in (("identity", identity_verdict()), ("privileges", privileges_verdict()),
@@ -1050,6 +1328,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="adsb-health", description=__doc__)
     ap.add_argument("--min-free-gb", type=float, default=1.0)
     ap.add_argument("--coarse-is-normal", choices=("true", "false"), default="false")
+    ap.add_argument("--uat", action="store_true", help="this rig records 978 (step 75 decides)")
     ap.add_argument("--state", default=STATE_PATH)
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true")

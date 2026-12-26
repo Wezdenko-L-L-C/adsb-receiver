@@ -87,8 +87,10 @@
 #   now; verify then passes on the configuration alone, with a warning, while journald has no file
 #   open under /var/log/journal/<machine-id>/, and runs its disk checks once it has one.
 #   Under update.sh, the restart happens only when the drop-in changed, the running journald has no
-#   file open under /var/log/journal/<machine-id>/ (its /proc/<pid>/fd links), or journald started
-#   before the drop-in was last written (a run that died before its restart); a second run on a rig
+#   file open under /var/log/journal/<machine-id>/ (its /proc/<pid>/fd links), journald started
+#   before the drop-in was last written (a run by hand, or one that died before its restart), or the
+#   drop-in is dated ahead of the clock (it is given the time now before the restart, so this is
+#   once; a run by hand leaves its time alone); a second run on a rig
 #   whose journald is already on /var with the current drop-in loaded does not restart journald.
 #
 # ⚠️ A rollback by update.sh to a tree without this step does not run it (it runs the applied tree's
@@ -109,7 +111,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 parse_args "$@"
 require_root "$@"
 
-for t in systemctl systemd-analyze systemd-tmpfiles systemd-cat journalctl busctl cmp; do
+for t in systemctl systemd-analyze systemd-tmpfiles systemd-cat journalctl ps cmp; do
   command -v "$t" >/dev/null || die "$t is not installed"
 done
 
@@ -202,32 +204,33 @@ journald_on_var() {
   return 1
 }
 
-# journald_newer_than_dropin: the running journald's main process started after the drop-in was last
-# written, so it has read it. Both in microseconds of wall-clock time: the start is
-# ExecMainStartTimestamp read raw over D-Bus (systemctl show prints it to the second, and install
-# writes the drop-in and restarts journald within one), the drop-in's the mtime. An empty, zero or
-# unreadable value is logged and returns 1, so journald is restarted. ⚠️ Wall-clock: a clock stepped back between
-# the two makes journald look older. On a rig with no RTC (the stationary may have none; not built,
-# not seen), fake-hwclock can boot journald with a start time earlier than the drop-in's mtime: the
-# next update.sh run then restarts journald under the lock (the stream risk this step limits); verify
-# does not read this, only whether journald is on /var. Bounded: that restart gives journald
-# a start time after the mtime. Seen on the 🎒 portable (RTC), 2026-10-10: ExecMainStartTimestamp
-# matches the start the monotonic clock implies to within milliseconds.
-JOURNALD_BUS_PATH=/org/freedesktop/systemd1/unit/systemd_2djournald_2eservice   # "-" and "." escaped
+# journald_newer_than_dropin: the running journald started after the drop-in was last written, so it
+# has read it. The start is the time now less how long the process has run (ps), in whole seconds, so
+# it does not depend on what the clock said when journald started: a clock that was ahead then, or
+# behind (a rig with no RTC can boot so), does not change it. A drop-in dated ahead of the clock
+# cannot be compared with the start and returns 1, as does a value that cannot be read, which is
+# logged; under update.sh journald is then restarted. ⚠️ A drop-in written in the second journald
+# started, or the next, can read as loaded; install_step does not ask when this run wrote it. A
+# clock stepped back after the drop-in was written can make a loaded one read as newer, or as ahead:
+# the next update.sh run then restarts journald once more. ⚠️ A clock stepped forward after a drop-in
+# was written, but before journald was restarted on it (an edit by hand, or a run that died), can
+# make that unread drop-in read as loaded until journald next restarts. The verify does not read
+# this, only whether journald is on /var.
 journald_newer_than_dropin() {
-  local type start m
-  read -r type start < <(busctl get-property org.freedesktop.systemd1 "$JOURNALD_BUS_PATH" \
-    org.freedesktop.systemd1.Service ExecMainStartTimestamp 2>/dev/null) || true
-  m=$(stat -c '%.6Y' "$DROPIN" 2>/dev/null) || m=
-  if ! [[ ${type:-} == t && ${start:-} =~ ^[1-9][0-9]*$ ]]; then
-    log "journald's ExecMainStartTimestamp read as '${type:-} ${start:-}', not 't <µs>'; treated as older than the drop-in"
+  local pid etimes='' m now
+  pid=$(journald_pid)
+  if [[ -n $pid ]]; then etimes=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ') || etimes=; fi
+  m=$(stat -c %Y -- "$DROPIN" 2>/dev/null) || m=
+  if ! [[ $etimes =~ ^[0-9]+$ ]]; then
+    log "how long journald (PID ${pid:-none}) has run read as '$etimes', not seconds; treated as older than the drop-in"
     return 1
   fi
-  if ! [[ $m =~ ^[0-9]+\.[0-9]{6}$ ]]; then
-    log "$DROPIN's mtime read as '$m', not '<s>.<µs>'; journald treated as older than the drop-in"
+  if ! [[ $m =~ ^[0-9]+$ ]]; then
+    log "$DROPIN's mtime read as '$m', not seconds; journald treated as older than the drop-in"
     return 1
   fi
-  ((start > 10#${m/./}))
+  now=$(date +%s)
+  ((m <= now - etimes))
 }
 
 # install_dropin: render, diff, install by rename. Sets CHANGED to 0 or 1.
@@ -255,6 +258,20 @@ install_dropin() {
   run mv -f "$tmp" "$DROPIN" || { rm -f -- "$tmp"; die "could not rename $tmp to $DROPIN; $DROPIN was not changed"; }
   CHANGED=1
   log "$DROPIN changed; installed by rename"
+}
+
+# redate_if_ahead: a drop-in dated ahead of the clock (the clock was ahead when it was written) is
+# given the time now. Left as it was, it would be later than every start of journald until the clock
+# passed it, and no restart would clear that. Called only just before a restart: without one, the new
+# time would hide that the drop-in had been ahead.
+redate_if_ahead() {
+  local t
+  t=$(stat -c %Y -- "$DROPIN")
+  if ((t > $(date +%s))); then
+    guard_path "$DROPIN"
+    log "$DROPIN is dated ahead of the clock ($(date -u -d "@$t" +%Y-%m-%dT%H:%M:%SZ)); giving it the time now"
+    run touch -- "$DROPIN"
+  fi
 }
 
 # unit_mark <unit>: "InvocationID NRestarts", or nothing if the unit is not loaded.
@@ -340,7 +357,8 @@ install_step() {
 
   # Skipped only when this run left the drop-in as it was, journald has a file open under /var, and
   # journald started after the drop-in was last written. The last catches a drop-in written by an
-  # earlier run that died before the restart (as at the die above): unchanged now, but never loaded.
+  # earlier run that died before the restart (as at the die above), or by a run by hand: unchanged
+  # now, but never loaded. It also catches one dated ahead of the clock.
   if ((CHANGED == 0)) && journald_on_var && journald_newer_than_dropin; then
     log "journald (PID $(journald_pid)) has a file open under $JOURNAL_DIR/$MID/, started after the drop-in was written, and the drop-in is unchanged; not restarted"
     return 0
@@ -359,6 +377,9 @@ install_step() {
     if [[ -n ${BEFORE[$u]} ]]; then log "$u InvocationID and NRestarts before journald's restart: ${BEFORE[$u]}"; fi
   done
   FD_BEFORE=$(fd_store)
+  redate_if_ahead
+  # File times and ps count whole seconds: start journald in a later second than the drop-in's.
+  sleep 1
   unit restart "$JOURNALD"
   log "timeout $FLUSH_BOUND journalctl --flush"
   timeout "$FLUSH_BOUND" journalctl --flush || rc=$?
@@ -367,7 +388,7 @@ install_step() {
   # below warns and does not die. Dying would restore nothing: under update.sh it rolls back, and
   # the rollback re-runs the applied steps, which cannot undo a session already ended; and the
   # restart repeats on every update.sh run while its cause holds (a changed drop-in, journald not on
-  # /var, or journald started before the drop-in was written), so a die would turn one gap into
+  # /var, or journald not started after the drop-in was written), so a die would turn one gap into
   # failed updates. It runs before a failed flush's die too: journald has been restarted either way.
   local when='after the flush'
   ((rc == 0)) || when='after the restart (the flush failed)'

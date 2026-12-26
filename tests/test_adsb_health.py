@@ -838,5 +838,449 @@ class StateDirProbe(unittest.TestCase):
             self.assertTrue(H.state_dir_verdict(self.state)[0].startswith("not probed"))
 
 
+STARTED = T0 - 86400
+
+
+def status(now, name, **kw):
+    """A 978 writer.json, as bin/adsb-writer writes it."""
+    w = {"stream": name, "state": "recording", "connected": True, "updated_at": iso(now),
+         "started_at": iso(STARTED), "pid": 700, "message_lines_total": 1000}
+    w.update(kw)
+    return w
+
+
+class UatRig(Rig):
+    """A rig with 978. air, ground and map are the files' contents, None for no file."""
+
+    def __init__(self):
+        self.air, self.ground, self.lines_total, self.messages = {}, {}, 1000, 50
+        self.map, self.load = {}, "loaded"
+        super().__init__()
+
+    def uat(self, now):
+        def one(k, kw):
+            name, _, _ = H.UAT_STREAMS[k]
+            w = None if kw is None else status(now, name, **{"message_lines_total": self.lines_total, **kw})
+            return H.uat_stream(name, w, "absent" if w is None else "ok", now, self.load)
+        m = None if self.map is None else {"now": now, "messages": self.messages, "aircraft": [], **self.map}
+        return {"units": {"x": "loaded"}, "air": one("air", self.air), "ground": one("ground", self.ground),
+                "map": H.uat_map(m, "absent" if m is None else "ok", now)}
+
+    def tick(self, ok=True, fresh=False, dt=300, lines=0, messages=0, **kw):
+        self.lines_total += lines
+        self.messages += messages
+        return super().tick(ok, fresh, dt, uat=self.uat(self.now + (0 if fresh else dt)), **kw)
+
+    def run(self, n, **kw):
+        """n runs; every line they posted, the daily post's left out."""
+        return [x for _ in range(n) for x in self.tick(**kw) if not x.startswith(("Daily status", "978: "))]
+
+    def level(self, key):
+        return self.state["uat"]["levels"][key]
+
+
+OUT = {"state": "waiting", "connected": False}
+
+
+class UatNotRecording(unittest.TestCase):
+    def test_a_day_of_traffic_and_a_quiet_sky_say_nothing(self):
+        r = UatRig()
+        self.assertEqual(r.run(288, lines=500, messages=400), [])
+        self.assertEqual(r.run(288), [])          # a quiet sky: neither count moves
+        self.assertFalse(H.ping_fails(r.state, r.now))
+
+    def test_stick_out_is_one_line_and_one_on_recovery(self):
+        r = UatRig()
+        r.air = r.ground = OUT
+        self.assertEqual(r.run(7), [])             # the 7th run is 30 min after the first that saw it
+        since = int(r.now - 1800)
+        self.assertEqual(r.run(1), ["ALERT: 978 not recording (air: not connected; ground: not connected), "
+                                    f"since <t:{since}:f>"])
+        self.assertTrue(H.ping_fails(r.state, r.now))
+        self.assertEqual(r.run(12), [])
+        self.assertEqual(r.open, ["uat_not_recording"])   # and no 1090 alert
+        r.air = r.ground = {}
+        self.assertEqual(r.run(1), [])
+        self.assertEqual(r.run(1), ["Back to normal: 978 not recording, lasted 1 h 45 min"])
+        self.assertEqual(r.run(12), [])
+
+    def test_one_stream_only_is_named_alone(self):
+        for k, other in (("air", "ground"), ("ground", "air")):
+            with self.subTest(k):
+                r = UatRig()
+                setattr(r, k, {"updated_at": iso(T0 - 3600)})
+                lines = r.run(8)
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f"({k}: status not updated)", lines[0])
+                self.assertNotIn(other, lines[0])
+
+    def test_a_short_outage_and_a_gap_in_the_runs_do_not_alert(self):
+        r = UatRig()
+        r.air = r.ground = OUT
+        self.assertEqual(r.run(6), [])
+        r.air = r.ground = {}
+        self.assertEqual(r.run(1), [])
+        r.air = r.ground = OUT
+        self.assertEqual(r.run(6), [])
+        self.assertEqual(r.run(1, dt=7200), [])    # the rig was off: 30 min start again
+        self.assertEqual(r.run(6), [])
+        self.assertEqual(len(r.run(1)), 1)
+
+    def test_a_maintenance_window_does_not_suspend_it(self):
+        r = UatRig()
+        r.air = OUT
+        self.assertEqual(len(r.run(8, window_busy=True)), 1)
+
+    def test_a_stream_never_set_up_is_not_judged_but_a_missing_status_is(self):
+        r = UatRig()
+        r.air = r.ground = r.map = None
+        r.load = "not-found"
+        self.assertEqual(r.run(12), [])
+        self.assertIsNone(r.raw["uat_not_recording"])
+        self.assertIn("978: air not set up; ground not set up; map file missing",
+                      H.uat_daily(r.uat(r.now), False))
+        r.load = "loaded"
+        self.assertIn("(air: no status file; ground: no status file)", r.run(8)[0])
+
+    def test_what_counts_as_recording(self):
+        def bad(**kw):
+            return H.uat_stream("uat-air", status(T0, "uat-air", **kw), "ok", T0, "loaded")["bad"]
+        self.assertFalse(bad())
+        for kw in ({"connected": 1}, {"connected": False}, {"state": "stopped"}, {"stream": "uat-ground"},
+                   {"updated_at": None}, {"updated_at": iso(T0 - 121)}, {"updated_at": iso(T0 + 121)}):
+            with self.subTest(kw):
+                self.assertTrue(bad(**kw))
+        for kw in ({"message_lines_total": True}, {"message_lines_total": -1}, {"message_lines_total": 1.5},
+                   {"message_lines_total": 10 ** 30}, {"started_at": "@everyone"}, {"pid": "1"}):
+            with self.subTest(kw):                # recording, but its count is not used
+                self.assertFalse(bad(**kw))
+                self.assertIsNone(H.uat_stream("uat-air", status(T0, "uat-air", **kw), "ok", T0, "loaded")["lines"])
+
+
+class UatMap(unittest.TestCase):
+    def stuck(self):
+        """A rig whose stuck alert has just been posted."""
+        r = UatRig()
+        self.lines = r.run(7, lines=100)
+        self.assertEqual(len(self.lines), 1)
+        return r
+
+    def test_stuck(self):
+        self.stuck()
+        self.assertEqual(self.lines, [
+            "ALERT: 978 map not decoding (stuck: 700 messages arrived and none was decoded. The recording is "
+            "not affected. To fix: `sudo systemctl restart skyaware978`. If that does not clear it, check "
+            f"the rig's clock), since <t:{int(T0)}:f>"])
+
+    def test_one_line_under_the_threshold_and_at_it(self):
+        for total, want in ((199, 0), (200, 1)):
+            with self.subTest(total):
+                r = UatRig()
+                self.assertEqual(r.run(1, lines=total), [])
+                self.assertEqual(len(r.run(12)), want)
+
+    def test_many_lines_in_under_30_minutes_do_not_alert(self):
+        r = UatRig()
+        self.assertEqual(r.run(5, lines=5000), [])
+        self.assertFalse(r.raw["uat_map"])
+        r.tick()
+        self.assertTrue(r.raw["uat_map"])
+
+    def test_each_reset_starts_the_baseline_again(self):
+        def restart(r):
+            r.air, r.lines_total = {"started_at": iso(r.now), "pid": 701}, 0
+
+        def new_pid(r):
+            r.air = {"pid": 701}
+
+        def fewer(r):
+            r.lines_total = 5
+
+        def up(r):
+            r.messages += 1
+
+        def down_(r):
+            r.messages = 0
+        for reset in (restart, new_pid, fewer, up, down_):
+            with self.subTest(reset.__name__):
+                r = UatRig()
+                self.assertEqual(r.run(5, lines=100), [])
+                reset(r)
+                self.assertEqual(r.run(6, lines=100), [])
+                self.assertFalse(r.raw["uat_map"])
+                self.assertEqual(len(r.run(2, lines=100)), 1)
+
+    def test_a_gap_in_the_runs_starts_the_baseline_again(self):
+        r = UatRig()
+        self.assertEqual(r.run(5, lines=100), [])
+        r.tick(dt=7200, lines=100)
+        self.assertFalse(r.raw["uat_map"])
+
+    def stays_open_until_a_rise(self, r):
+        self.assertEqual(r.run(4, lines=10), [])
+        self.assertIsNone(r.raw["uat_map"])
+        self.assertTrue(r.level("uat_map")["open"])
+        self.assertEqual(r.run(1, lines=10, messages=1), [])
+        self.assertIn("Back to normal: 978 map not decoding", r.run(1)[0])
+
+    def test_stuck_clears_when_the_count_rises(self):
+        r = self.stuck()
+        self.assertEqual(r.run(1, lines=100, messages=80), [])
+        self.assertIn("Back to normal: 978 map not decoding", r.run(1, lines=100, messages=80)[0])
+
+    def test_a_restart_of_skyaware978_does_not_close_a_stuck_alert(self):
+        r = self.stuck()
+        r.messages = 0
+        self.stays_open_until_a_rise(r)
+
+    def test_a_run_that_lands_mid_restart_does_not_close_a_stuck_alert(self):
+        for m in (None, {"now": T0}):             # the file is missing, or old, for one run
+            with self.subTest(m):
+                r = self.stuck()
+                r.map = m
+                self.assertEqual(r.run(1), [])
+                r.map, r.messages = {}, 0
+                self.stays_open_until_a_rise(r)
+
+    def test_a_state_saved_without_stuck(self):
+        r = self.stuck()
+        del r.state["uat"]["stuck"]
+        r.map = None
+        self.assertEqual(r.run(1), [])
+        r.map = {}
+        self.stays_open_until_a_rise(r)
+        r = UatRig()                              # none open: the next alert is told apart as usual
+        r.run(1)
+        del r.state["uat"]["stuck"]
+        r.map = None
+        self.assertEqual(len(r.run(8, lines=1)), 1)
+        r.map = {}
+        self.assertIn("Back to normal: 978 map not decoding", r.run(2)[0])
+
+    def test_an_air_writer_restart_does_not_close_an_open_alert(self):
+        r = self.stuck()
+        r.air = {"pid": 701}
+        self.assertEqual(r.run(4, lines=10), [])
+        self.assertIsNone(r.raw["uat_map"])
+        self.assertTrue(r.level("uat_map")["open"])
+
+    def test_a_file_that_goes_missing_does_not_close_a_stuck_alert(self):
+        r = self.stuck()
+        r.map = None
+        self.assertEqual(r.run(12, lines=10), [])
+        self.assertTrue(r.level("uat_map")["open"])
+
+    def test_not_writing_missing_or_old(self):
+        for m in (None, {"now": T0}):
+            with self.subTest(m):
+                r = UatRig()
+                r.run(1, lines=10, messages=5)
+                r.map = m
+                lines = r.run(8, lines=1)
+                self.assertEqual(len(lines), 1)
+                self.assertIn("ALERT: 978 map not decoding (skyaware978 is not writing its file. The recording "
+                              "is not affected. To fix: `sudo systemctl restart skyaware978`), since", lines[0])
+                r.map = {}
+                self.assertEqual(r.run(1), [])
+                self.assertEqual(len(r.run(1)), 1)  # clears although no new message came
+                self.assertFalse(r.level("uat_map")["open"])
+
+    def test_not_writing_with_no_lines_arriving_is_not_judged_a_fault(self):
+        r = UatRig()
+        r.map = None
+        self.assertEqual(r.run(24), [])
+
+    def test_a_file_120_s_old_is_fresh(self):
+        self.assertEqual(H.uat_map({"now": T0 - 120, "messages": 1}, "ok", T0)["file"], "fresh")
+        self.assertEqual(H.uat_map({"now": T0 - 121, "messages": 1}, "ok", T0)["file"], "old")
+
+    def test_malformed_values_give_no_judgment(self):
+        nan, inf = float("nan"), float("inf")
+        for bad in ({"messages": True}, {"messages": "9"}, {"messages": -1}, {"messages": 1.0},
+                    {"messages": 10 ** 30}, {"messages": None}, {"now": nan}, {"now": inf}, {"now": True},
+                    {"now": "1"}, {"now": 1e300}, {"now": 10 ** 400}, {"now": -5}, {"now": T0 * 2}):
+            with self.subTest(bad):
+                r = UatRig()
+                r.map = bad
+                self.assertEqual(r.run(9, lines=100), [])
+                self.assertIsNone(r.raw["uat_map"])
+
+    def test_not_judged_and_never_open_with_not_recording(self):
+        r = self.stuck()
+        r.ground = OUT
+        lines = r.run(10, lines=100)
+        self.assertEqual(len(lines), 1)            # no false "Back to normal" for the map
+        self.assertIn("ALERT: 978 not recording (ground: not connected)", lines[0])
+        self.assertEqual(r.open, ["uat_not_recording"])
+        self.assertIsNone(r.raw["uat_map"])
+        r.ground = {}
+        lines = r.run(9, lines=100)                # still stuck: said again
+        self.assertEqual([x.split(" (")[0].split(",")[0] for x in lines],
+                         ["Back to normal: 978 not recording", "ALERT: 978 map not decoding"])
+
+
+class UatDailyAndNull(unittest.TestCase):
+    def test_daily_line(self):
+        r = UatRig()
+        r.now = T0 + 2 * 3600 - 300
+        lines = r.tick()
+        self.assertTrue(lines[0].endswith(": all clear"))
+        n = f"(1000 messages since <t:{int(STARTED)}:f>)"
+        self.assertEqual(lines[1:], [f"978: air recording {n}; ground recording {n}; map file current"])
+
+    def test_daily_line_with_the_stick_out(self):
+        r = UatRig()
+        r.now = T0 + 3600
+        r.air = r.ground = OUT
+        r.run(8)
+        r.now = T0 + 86400 + 2 * 3600
+        lines = r.tick()
+        self.assertIn("1 open: 978 not recording", lines[0])
+        self.assertEqual(lines[1], "978: air not connected; ground not connected; map file current")
+
+    def test_without_978_nothing_is_said_or_kept(self):
+        r = Rig()
+        r.now = T0 + 2 * 3600 - 300
+        self.assertEqual(r.tick(), ["Daily status, running aaaaaaaaaaaa: all clear"])
+        self.assertIsNone(r.state["uat"])
+        self.assertEqual(set(r.raw), set(H.LABELS))
+        self.assertEqual(set(r.state["levels"]), set(H.LABELS))
+
+    def test_978_taken_out_of_station_yml_drops_an_open_alert(self):
+        r = UatRig()
+        r.air = OUT
+        r.run(8)
+        self.assertTrue(H.ping_fails(r.state, r.now))
+        r.state["unsent"] = [["uat_map", T0, T0 + 1], ["disk_low", T0, T0 + 1]]
+        lines = Rig.tick(r)
+        self.assertFalse(has(lines, "978"))
+        self.assertTrue(has(lines, "Was alerting: archive disk low"))
+        self.assertFalse(H.ping_fails(r.state, r.now))
+
+    def test_an_open_978_alert_is_kept_out_of_the_older_trees_levels(self):
+        r = UatRig()
+        r.air = OUT
+        r.run(8)
+        self.assertEqual(set(r.state["levels"]), set(H.LABELS))
+
+    def test_a_state_from_before_978_is_no_first_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "state.json")
+            old = H.new_state()
+            del old["uat"]
+            old["held"] = 2
+            H.save_state(p, old)
+            s, fresh = H.load_state(p)
+            self.assertEqual((s["held"], s["uat"], fresh), (2, None, False))
+
+    def test_the_978_state_survives_the_disk(self):
+        r = UatRig()
+        with tempfile.TemporaryDirectory() as d:
+            p, lines = os.path.join(d, "state.json"), []
+            for _ in range(7):
+                lines += r.run(1, lines=100)
+                H.save_state(p, r.state)
+                r.state, fresh = H.load_state(p)
+                self.assertFalse(fresh)
+        self.assertEqual(len(lines), 1)
+
+
+class UatFiles(unittest.TestCase):
+    """gather_uat() on real files, with systemctl stubbed."""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.addCleanup(self.d.cleanup)
+        d = self.d.name
+        self.paths = {k: os.path.join(d, k + ".json") for k in ("air", "ground", "map")}
+        self.streams = {k: (n, self.paths[k], u) for k, (n, _, u) in H.UAT_STREAMS.items()}
+        for k in self.streams:
+            self.put(k, json.dumps(status(T0, self.streams[k][0])))
+        self.put("map", json.dumps({"now": T0, "messages": 7, "aircraft": []}))
+        self.show = (0, "\n".join(f"Id={u}\nLoadState=loaded\n" for _, _, u in self.streams.values()), "")
+
+    def put(self, k, text):
+        with open(self.paths[k], "w") as f:
+            f.write(text)
+
+    def gather(self):
+        with mock.patch.object(H, "UAT_STREAMS", self.streams), \
+             mock.patch.object(H, "UAT_MAP_JSON", self.paths["map"]), \
+             mock.patch.object(H, "run_cmd_err", side_effect=lambda argv: self.calls.append(argv) or self.show):
+            self.calls = []
+            return H.gather_uat(T0)
+
+    def verdicts(self):
+        return dict(H.uat_dry_run_inputs(self.gather()))
+
+    def test_good_files_and_one_systemctl_call(self):
+        u = self.gather()
+        self.assertEqual((u["air"]["bad"], u["ground"]["bad"], u["map"]["file"]), (False, False, "fresh"))
+        self.assertEqual(len(self.calls), 1)       # RUN_BOUND_S counts one for both units
+        self.assertEqual(set(self.verdicts().values()), {"ok"})
+
+    def test_unusable_map_files(self):
+        big = json.dumps({"now": T0, "messages": 7, "x": "y" * H.UAT_MAP_MAX})
+        for text in ("", "{not json", "[]", "[" * 200000, '{"now": NaN, "messages": 7}',
+                     '{"now": 1, "messages": ' + "9" * 5000 + "}", big):
+            with self.subTest(text[:30]):
+                self.put("map", text)
+                self.assertEqual(self.gather()["map"]["file"], "unusable")
+                self.assertEqual(self.verdicts()["skyaware978/aircraft.json"], "unusable")  # not UNREADABLE
+
+    def test_absent_symlink_and_denied(self):
+        os.unlink(self.paths["map"])
+        self.assertEqual(self.gather()["map"]["file"], "missing")
+        os.symlink(self.paths["air"], self.paths["map"])
+        self.assertEqual(self.gather()["map"]["file"], "unusable")
+        self.assertTrue(self.verdicts()["skyaware978/aircraft.json"].startswith("UNREADABLE (denied"))
+
+    def test_systemctl_answers(self):
+        os.unlink(self.paths["air"])
+        self.assertTrue(self.gather()["air"]["bad"])
+        self.show = (0, self.show[1].replace("loaded", "not-found"), "")
+        self.assertIsNone(self.gather()["air"]["bad"])
+        for show in ((1, "", "boom"), (None, "", "TimeoutExpired"), (0, "", ""), (0, "Id=x\nLoadState=loaded\n", "")):
+            with self.subTest(show), redirect_stderr(io.StringIO()) as err:
+                self.show = show
+                u = self.gather()
+                self.assertIsNone(u["units"])
+                self.assertTrue(u["air"]["bad"])   # not known to be absent: judged
+                self.assertIn("978 units gave no answer", err.getvalue())
+
+    def test_nothing_from_the_files_is_sent(self):
+        evil = "@everyone https://evil.invalid"
+        self.put("air", json.dumps(status(T0, "uat-air", state=evil, source=evil, last_clock=evil)))
+        self.put("map", json.dumps({"now": T0, "messages": evil, "aircraft": [{"flight": evil}]}))
+        u, st = self.gather(), H.new_state()
+        sent = [H.uat_daily(u, False)]
+        for i in range(10):
+            sent += H.step(st, obs(T0 + 300 * i, uat=u), T0 + 300 * i, cfg(), False)[0]
+        self.assertTrue(has(sent, "ALERT: 978 not recording"))
+        self.assertFalse(has(sent, "evil"))
+
+
+class UatWholeRun(WholeRun):
+    """The whole-run tests again with --uat, and what the option adds."""
+
+    def go(self, behavior, *extra, **kw):
+        with mock.patch.object(H, "gather_uat", side_effect=self.uat):
+            return super().go(behavior, "--uat", *extra, **kw)
+
+    def uat(self, now):
+        r = UatRig()
+        return r.uat(now)
+
+    def test_dry_run_prints_978_only_with_uat(self):
+        _, with_uat = self.go(lambda req: FakeResp(204), "--dry-run")
+        _, without = WholeRun.go(self, lambda req: FakeResp(204), "--dry-run")
+        self.assertIn("condition uat_map: not judged (", with_uat)
+        self.assertIn("input skyaware978/aircraft.json: ok\n", with_uat)
+        self.assertNotIn("uat", without)
+        self.assertNotIn("978", without)
+        added = [x for x in with_uat.splitlines() if x not in without.splitlines()]
+        self.assertTrue(all("978" in x or "uat" in x for x in added), added)
+
+
 if __name__ == "__main__":
     unittest.main()

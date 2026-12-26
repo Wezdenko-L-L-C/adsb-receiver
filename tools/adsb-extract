@@ -43,6 +43,55 @@
 #       up). The totals line counts warned files apart from failing ones.
 #       Exits 0 otherwise. ℹ️ --check still exits 0 whatever it finds, a torn
 #       file included.
+#       A 978 file is judged by its own rules instead (THE 978 FILES, below), with
+#       a line and a totals line of its own; 978 and 1090 files can be mixed.
+#   adsb-extract --lines FILE
+#       The lines of one 978 file on stdout as dump978 sent them, the '!' lines
+#       included, in file order, each with its newline back; no events. For
+#       replaying into skyaware978. A 1090 file is refused, with nothing on
+#       stdout. A record that is no printable line of at most 4096 bytes is left
+#       out. Exits 0 only when the file is whole and nothing was left out;
+#       otherwise 1, with the reason on stderr.
+#       ⚠️ t= is as recorded. skyaware978 drops an aircraft last heard over 300 s
+#       before the present (✅ read in track.cc and track.h at the pinned commit,
+#       2026-12-25), so replaying an older file needs its times moved first.
+#
+# THE 978 FILES (PLAN "The archive", and "--decode judges linktype 148")
+#   The same pcap container with linktype 148. A payload starting '-', '+' or
+#   '!' is a line of dump978's raw port without its newline; one starting with a
+#   lowercase letter is an event. The form is dump978's own (✅ read in
+#   uat_message.cc at the pinned commit, 2026-12-25):
+#     -<hex>;rs=N;rssi=N.N;t=S.mmm;     and the same after '+'
+#     !key=value;key=value;             once per connection
+#   dump978 leaves rs= out when it is 0, and rssi= when it is 0, so neither is
+#   required. rt= is accepted: dump978 writes it for a Stratux radio.
+#   --decode fails a file for any of these, naming the rule, how many records
+#   broke it and the first one's number, never its bytes:
+#     - a record that is neither a line nor an event, or a line not in the form;
+#     - a '+' line in an air file, or a '-' line in a ground file;
+#     - hex that is not 36 or 68 characters after '-', or 864 after '+';
+#     - an air line whose payload type disagrees with its length: type 0 is 36
+#       characters, every other type 68;
+#     - t= missing, or outside the file's interval: from the second in its name to
+#       the next 10-minute UTC boundary, with UAT_SLACK_MS allowed at each end;
+#     - a name that is not a 978 archive file's, a start event whose stream= is
+#       missing or disagrees with the name, or another linktype under a 978 name;
+#     - a torn tail, or a file over MAX_UAT_FILE bytes.
+#   ℹ️ Only the first file after the writer starts has a start event. In every
+#   other file the name alone says which stream it is.
+#   THE SLACK. t= is when dump978 received the message and the interval is where
+#   the writer's receive time fell, on the same clock. A message received just
+#   before a boundary is written just after it, later still if the writer was
+#   held by an fsync or an expiry. 10 s covers that and a small clock step.
+#   A LARGER STEP cannot be told from a wrong t= by the times alone, so the
+#   file's `clock` events decide: if one says UNSYNCED or unavailable, lines
+#   outside the interval are a warning, not a failure. ⚠️ A step whose UNSYNCED
+#   event is in the file before it still fails the file after it.
+#   A file with no '-' or '+' line is a warning, "!! no messages": the writer
+#   writes one for every interval, and an air file is often quiet.
+#   "addresses" are the 24-bit address fields of the well-formed air lines,
+#   whatever their address qualifier says, so not all are ICAO addresses.
+#   ⚠️ There is no checksum in a line: one altered into another valid form passes.
 #
 # THE DECODE (the hand recipe used for the pulls of 2026-10-05 to 2026-10-10)
 #   A long frame's 14 data bytes, after unescaping, are a 112-bit Mode S
@@ -104,12 +153,42 @@ UAT_COUNTER = 0xFF004D4C4155  # readsb's MAGIC_UAT_TIMESTAMP: see THE 978 MARKER
 CRC24_GENERATOR = 0xFFF409  # x^24 + x^23 + ... + x^10 + x^3 + 1; the x^24 term is implicit
 NAME_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:\.\d+)?\.beast\.pcap(?:(?:\.\d+)?\.torn)?$")
 
+# THE 978 FILES, in the header, explains these.
+LINKTYPE_USER1 = 148
+UAT_NAME_RE = re.compile(
+    r"([0-9]{8}T[0-9]{6}Z)(?:\.[0-9]+)?\.(uat-air|uat-ground)\.pcap(?:(?:\.[0-9]+)?\.torn)?")
+UAT_MAX_LINE = 4096             # the writer's own limit (PLAN, "What a file holds besides lines")
+MAX_UAT_FILE = 64 * 1024 * 1024  # over 20 times ten minutes at the highest rate seen (393 MB a day)
+UAT_ROTATE_S = 600
+UAT_SLACK_MS = 10_000
+UAT_KIND = {"uat-air": b"-", "uat-ground": b"+"}
+UAT_HEX = {b"-": (36, 68), b"+": (864,)}
+UAT_MESSAGE_RE = re.compile(
+    rb"[-+]([0-9a-f]+);(?:rs=[0-9]{1,3};)?(?:rssi=-?[0-9]{1,3}\.[0-9];)?"
+    rb"(?:t=([0-9]{1,12})\.([0-9]{3});)?(?:rt=[0-9]{1,20};)?")
+UAT_META_RE = re.compile(rb"!(?:[0-9A-Za-z_.-]+=[ -:<-~]*;)+")
+UAT_PRINTABLE_RE = re.compile(rb"[-+!][ -~]*")
+EVENT_WORDS = ("start", "stop", "connected", "disconnected", "clock", "position", "expired", "resync")
 
-def read_pcap(path):
-    """(records, note): records are (wall_ns, payload); note is None for a
-    clean file, or says where reading stopped."""
+
+def pcap_linktype(path):
+    """The file's linktype, or None if it does not start with a pcap header."""
     with open(path, "rb") as f:
-        data = f.read()
+        head = f.read(24)
+    fmt = MAGICS.get(head[:4])
+    if fmt is None or len(head) < 24:
+        return None
+    return struct.unpack(fmt[0] + "I", head[20:24])[0]
+
+
+def read_pcap(path, want=LINKTYPE_USER0, limit=None):
+    """(records, note): records are (wall_ns, payload); note is None for a
+    clean file, or says where reading stopped. A file over limit bytes is not
+    parsed at all."""
+    with open(path, "rb") as f:
+        data = f.read() if limit is None else f.read(limit + 1)
+    if limit is not None and len(data) > limit:
+        return [], f"too large: over {limit} bytes, not read"
     if len(data) < 24:
         return [], f"torn: {len(data)} bytes, shorter than the pcap header"
     fmt = MAGICS.get(data[:4])
@@ -117,7 +196,7 @@ def read_pcap(path):
         return [], f"not a pcap file (magic {data[:4].hex()})"
     end, scale = fmt
     linktype = struct.unpack(end + "I", data[20:24])[0]
-    note = None if linktype == LINKTYPE_USER0 else f"linktype {linktype}, not {LINKTYPE_USER0}"
+    note = None if linktype == want else f"linktype {linktype}, not {want}"
     out = []
     off = 24
     while off < len(data):
@@ -258,6 +337,10 @@ def fit(points):
 
 
 def check(path, out=sys.stdout):
+    if pcap_linktype(path) == LINKTYPE_USER1:
+        note = f"a 978 file (linktype {LINKTYPE_USER1}): it has no BEAST counter to check; use --decode"
+        print(f"{path}: {note}", file=out)
+        return 0, note
     records, note = read_pcap(path)
     beast_frames = [(ts, p) for ts, p in records if p[:1] == b"\x1a"]
     frames = [(ts, p) for ts, p in beast_frames if not malformed(p)]
@@ -398,8 +481,193 @@ def decode(path):
     return st, addresses, reasons, warning
 
 
+def is_uat_file(path):
+    """True for a file 978's rules judge: its linktype or its name says 978."""
+    return (UAT_NAME_RE.fullmatch(os.path.basename(path)) is not None
+            or pcap_linktype(path) == LINKTYPE_USER1)
+
+
+def event_word(payload):
+    """An event's first word if the writer has it, else "other": a file's own
+    text is never printed."""
+    word = payload.split(b" ", 1)[0].decode("ascii", "replace")
+    return word if word in EVENT_WORDS else "other"
+
+
+def clock_untrusted(payload):
+    """True for a `clock` event saying UNSYNCED or unavailable."""
+    words = payload.split()
+    return words[:1] == [b"clock"] and (words[1:2] == [b"unavailable"] or b"state=UNSYNCED" in words)
+
+
+def decode_uat(path):
+    """(stats, addresses, reasons, warnings) for one 978 file: decode()'s
+    shape, by the rules in THE 978 FILES. No text here quotes the file."""
+    records, note = read_pcap(path, LINKTYPE_USER1, MAX_UAT_FILE)
+    st = {"records": len(records), "air": 0, "ground": 0, "meta": 0, "events": 0,
+          "stream": None, "note": note}
+    if note and note.startswith("linktype"):
+        return st, set(), [note], []  # its records are not lines: nothing to judge
+    reasons = [note] if note else []
+    lo = hi = None
+    m = UAT_NAME_RE.fullmatch(os.path.basename(path))
+    if m is None:
+        reasons.append("the name is not a 978 archive file's, so its stream and interval are not known")
+    else:
+        st["stream"] = m.group(2)
+        try:
+            opened = stem_ns(m.group(1)) // 1_000_000_000
+        except ValueError:
+            reasons.append("the name's time is not a real UTC second, so its interval is not known")
+        else:
+            lo = opened * 1000 - UAT_SLACK_MS
+            hi = (opened // UAT_ROTATE_S + 1) * UAT_ROTATE_S * 1000 + UAT_SLACK_MS
+    addresses = set()
+    kinds = {}
+    untrusted = False
+    broken = {}  # rule -> [how many records broke it, the first one's number]
+
+    def broke(rule, number):
+        broken.setdefault(rule, [0, number])[0] += 1
+
+    outside = "t= outside the file's interval"
+    for number, (_ts, p) in enumerate(records, 1):
+        first = p[:1]
+        if b"a" <= first <= b"z":
+            st["events"] += 1
+            word = event_word(p)
+            kinds[word] = kinds.get(word, 0) + 1
+            untrusted = untrusted or clock_untrusted(p)
+            if word == "start":
+                said = [w[7:] for w in p.split() if w.startswith(b"stream=")]
+                if len(said) != 1 or said[0] not in (b"uat-air", b"uat-ground"):
+                    broke("start event with no 978 stream=", number)
+                elif st["stream"] and said[0].decode("ascii") != st["stream"]:
+                    broke(f"start event whose stream= is not the name's ({st['stream']})", number)
+            continue
+        if first == b"!":
+            st["meta"] += 1
+            if len(p) > UAT_MAX_LINE or not UAT_META_RE.fullmatch(p):
+                broke("line not in dump978's form", number)
+            continue
+        if first not in UAT_HEX:
+            broke("record neither a line nor an event", number)
+            continue
+        st["air" if first == b"-" else "ground"] += 1
+        if st["stream"] and first != UAT_KIND[st["stream"]]:
+            broke(f"'{first.decode('ascii')}' line in a {st['stream']} file", number)
+        form = UAT_MESSAGE_RE.fullmatch(p) if len(p) <= UAT_MAX_LINE else None
+        if form is None:
+            broke("line not in dump978's form", number)
+            continue
+        digits, sec, ms = form.groups()
+        if sec is None:
+            broke("line with no t=", number)
+        elif lo is not None and not lo <= int(sec) * 1000 + int(ms) <= hi:
+            broke(outside, number)
+        if len(digits) not in UAT_HEX[first]:
+            broke("line of a wrong hex length (36 or 68 after '-', 864 after '+')", number)
+            continue
+        if first == b"-":
+            # The header's first byte: payload type (5 bits), address qualifier
+            # (3); the next three are the address (uat_message.cc).
+            if (int(digits[:2], 16) >> 3 == 0) != (len(digits) == 36):
+                broke("air line whose payload type disagrees with its length", number)
+                continue
+            addresses.add(digits[2:8])
+    warnings = []
+    for rule, (count, number) in broken.items():
+        text = f"{rule}: {count} (first: record {number})"
+        if rule == outside and untrusted:
+            warnings.append(f"clock not trusted in this file: {text}")
+        else:
+            reasons.append(text)
+    st["quiet"] = not (st["air"] or st["ground"])
+    if st["quiet"] and not reasons:
+        warnings.append("no messages: events: "
+                        + (", ".join(f"{k} {v}" for k, v in sorted(kinds.items())) or "none")
+                        + (f"; '!' lines {st['meta']}" if st["meta"] else ""))
+    return st, addresses, reasons, warnings
+
+
+def write_lines(path, out, err):
+    """--lines: the file's lines to the binary stream out; returns the exit status."""
+    try:
+        linktype = pcap_linktype(path)
+        if linktype != LINKTYPE_USER1:
+            what = "not a pcap file" if linktype is None else f"linktype {linktype}, not {LINKTYPE_USER1}"
+            print(f"{path}: not a 978 file ({what}): --lines refuses it", file=err)
+            return 1
+        records, note = read_pcap(path, LINKTYPE_USER1, MAX_UAT_FILE)
+    except OSError as e:
+        print(f"{path}: unreadable: {e}", file=err)
+        return 1
+    left_out = 0
+    for _ts, p in records:
+        if b"a" <= p[:1] <= b"z":
+            continue
+        # A newline or a control byte inside would be a second line, or reach a terminal.
+        if len(p) > UAT_MAX_LINE or not UAT_PRINTABLE_RE.fullmatch(p):
+            left_out += 1
+            continue
+        out.write(p + b"\n")
+    out.flush()
+    if note:
+        print(f"{path}: {note}", file=err)
+    if left_out:
+        print(f"{path}: {left_out} record(s) left out: not a printable line of at most {UAT_MAX_LINE} bytes",
+              file=err)
+    return 1 if note or left_out else 0
+
+
 def decode_files(paths, out=sys.stdout):
-    """Prints a line per file and a totals line; returns the exit status."""
+    """Prints a line per file, then a totals line for the 1090 files and one
+    for the 978 files, each only if there are any; returns the exit status."""
+    beast_paths, uat_paths = [], []
+    for path in paths:
+        try:
+            uat = is_uat_file(path)
+        except OSError:  # its own decode says why
+            uat = False
+        (uat_paths if uat else beast_paths).append(path)
+    status = decode_beast_files(beast_paths, out) if beast_paths or not uat_paths else 0
+    if uat_paths:
+        status = decode_uat_files(uat_paths, out) or status
+    return status
+
+
+def decode_uat_files(paths, out):
+    """decode_files() for the 978 files."""
+    every = set()
+    air = ground = failed = quiet = 0
+    for path in paths:
+        try:
+            st, addresses, reasons, warnings = decode_uat(path)
+        except OSError as e:
+            failed += 1
+            print(f"{path}: unreadable\n  !! FAILS: unreadable: {e}", file=out)
+            continue
+        every |= addresses
+        air += st["air"]
+        ground += st["ground"]
+        print(f"{path}: 978 {st['stream'] or 'stream unknown'}: {st['records']} records, {st['air']} air lines, "
+              f"{st['ground']} ground lines, {st['meta']} '!' lines, {st['events']} events, "
+              f"{len(addresses)} addresses; {st['note'] or 'complete'}", file=out)
+        if reasons:
+            failed += 1
+            print(f"  !! FAILS: {'; '.join(reasons)}", file=out)
+        elif st["quiet"]:
+            quiet += 1
+        for warning in warnings:
+            print(f"  !! {warning}", file=out)
+    print(f"978 total: {len(paths)} file(s), {failed} failing, {quiet} with no messages; "
+          f"{air} air and {ground} ground lines; "
+          f"{len(every)} distinct addresses across the set", file=out)
+    return 1 if failed else 0
+
+
+def decode_beast_files(paths, out):
+    """decode_files() for the 1090 files."""
     every = set()
     df1718 = valid = uat = failed = warned = 0
     for path in paths:
@@ -440,10 +708,21 @@ def main(argv=None):
     per_file.add_argument("--check", nargs="+", metavar="FILE", help="check these files instead")
     per_file.add_argument("--decode", nargs="+", metavar="FILE",
                           help="decode these files' DF17/18 frames instead, and count frames with "
-                               "readsb's 978 marker (none belongs here); exits 1 if any fails")
+                               "readsb's 978 marker (none belongs here); a 978 file is judged by its "
+                               "own rules; exits 1 if any fails")
+    per_file.add_argument("--lines", metavar="FILE",
+                          help="write a 978 file's lines to stdout instead, as dump978 sent them")
     a = ap.parse_args(argv)
-    if (a.check or a.decode) and (a.dir or a.time):
-        ap.error("--check and --decode take files only, not DIR TIME")
+    if (a.check or a.decode or a.lines) and (a.dir or a.time):
+        ap.error("--check, --decode and --lines take files only, not DIR TIME")
+    if a.lines:
+        try:
+            return write_lines(a.lines, sys.stdout.buffer, sys.stderr)
+        except BrokenPipeError:  # the reader went away
+            # Python flushes stdout again at exit: give it somewhere to go.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            print(f"{a.lines}: the reader closed the pipe before the end", file=sys.stderr)
+            return 1
     if a.decode:
         return decode_files(a.decode, sys.stdout)
     if a.check:
@@ -451,7 +730,7 @@ def main(argv=None):
             check(path)
         return 0
     if not a.dir or not a.time:
-        ap.error("give DIR and TIME, or --check FILE, or --decode FILE")
+        ap.error("give DIR and TIME, or --check FILE, or --decode FILE, or --lines FILE")
     try:
         t_ns = parse_utc(a.time)
     except ValueError as e:

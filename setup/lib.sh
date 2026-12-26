@@ -782,3 +782,125 @@ uat_serial_usable() {
 uat_serial_clashes() {
   [[ -n $2 && ( $1 == "$2"* || $1 == *"$2" ) ]]
 }
+
+# --- which stick is 978's (dongles.uat) ---------------------------------------------
+# One decision for the two steps gated by dongles.uat, 12-uat-decoder and 42-uat-writer.
+
+# USB device nodes. The tests point it elsewhere.
+USB_NODES=/dev/bus/usb
+
+# choose_uat: set UAT_SERIAL, "" for no 978 with UAT_WHY saying why, and UAT_DEV, the stick's
+# sysfs name, "" when it is not in. ⛔ Only a serial that passed uat_serial_usable gets into
+# UAT_SERIAL, and nothing else from station.yml reaches a unit, a udev rule or a command here.
+# READSB_NODE is the node of the stick with that serial when it is readsb that has it open, else "".
+UAT_SERIAL=
+UAT_WHY=
+UAT_DEV=
+# shellcheck disable=SC2034  # read by 12-uat-decoder
+READSB_NODE=
+choose_uat() {
+  local rc=0 v radio n
+  UAT_SERIAL=
+  UAT_WHY=
+  UAT_DEV=
+  READSB_NODE=
+  scan_sticks
+  v=$(read_dongles uat) || rc=$?
+  case $rc in
+    0) ;;
+    3) UAT_WHY="station.yml's dongles.uat is null or absent"; return 0 ;;
+    4) UAT_WHY="station.yml's dongles.uat is a list or a mapping, not one serial"
+       warn "$UAT_WHY, so there is no 978: correct it to the 978 stick's serial, in quotes"
+       return 0 ;;
+    *) die "could not read dongles.uat from station.yml (exit $rc): see above" ;;
+  esac
+  if ! uat_serial_usable "$v"; then
+    UAT_WHY="station.yml's dongles.uat is '$(printable "$v")' (unusual characters shown as ?), which is not a usable serial"
+    warn "$UAT_WHY, so there is no 978: a usable one is 1 to 32 letters, digits, dashes or underscores, starting with a letter or digit. Correct dongles.uat, or give the stick such a serial with rtl_eeprom -s"
+    return 0
+  fi
+  rc=0
+  radio=$(read_dongles adsb) || rc=$?
+  case $rc in
+    0|3|4) ;;
+    *) die "could not read dongles.adsb from station.yml (exit $rc): see above" ;;
+  esac
+  if [[ $radio == "$v" ]]; then
+    UAT_WHY="station.yml gives dongles.uat and dongles.adsb the same serial, $v"
+    warn "$UAT_WHY, so there is no 978: the stick stays the 1090 radio's. Give the 978 stick a serial of its own with rtl_eeprom -s and set dongles.uat to it"
+    return 0
+  fi
+  if uat_serial_clashes "$v" "$radio"; then
+    UAT_WHY="station.yml's dongles.uat, $v, starts or ends with dongles.adsb, $(printable "$radio")"
+    warn "$UAT_WHY, so there is no 978: readsb matches the serial it is given by a stick's start or end too, so it could take the 978 stick when the 1090 one is out. Give the 978 stick a serial that neither starts nor ends with the 1090 one, with rtl_eeprom -s, and set dongles.uat to it"
+    return 0
+  fi
+  n=$(count_serial "$v")
+  if ((n > 1)); then
+    UAT_WHY="$n sticks on USB have the 978 serial $v"
+    warn "$UAT_WHY, so there is no 978: they cannot be told apart ($(sticks_text)). Give each its own serial, with one stick plugged in at a time: rtl_eeprom -d 0 -s <serial>, then replug it"
+    return 0
+  fi
+  UAT_SERIAL=$v
+  find_uat_stick
+  leave_readsbs_stick
+  if [[ -z $UAT_SERIAL ]]; then return 0; fi
+  if [[ -n $UAT_DEV ]]; then
+    log "the 978 stick, serial $v, is $UAT_DEV"
+  else
+    warn "THE 978 STICK IS NOT PLUGGED IN: no RTL-SDR on USB has the serial $v (sticks in: $(sticks_text)). 978 is set up and enabled all the same, and nothing is received until the stick is in; dump978-fa retries by itself, at most 2 minutes apart"
+  fi
+}
+
+# find_uat_stick: look at USB again and set UAT_DEV. apt and the build take minutes, in which a
+# stick can be plugged in, pulled, or come back under another number.
+find_uat_stick() {
+  local i
+  UAT_DEV=
+  scan_sticks
+  for i in "${!STICK_SERIALS[@]}"; do
+    if [[ ${STICK_SERIALS[i]} == "$UAT_SERIAL" ]]; then UAT_DEV=${STICK_DEVS[i]}; fi
+  done
+}
+
+# leave_readsbs_stick: when readsb has the stick UAT_DEV open, there is no 978, whatever
+# dongles.adsb says: that stick is the one recording 1090. Its node is kept in READSB_NODE, which
+# give_back_nodes leaves as it is.
+leave_readsbs_stick() {
+  local node pid
+  if [[ -z $UAT_DEV ]]; then return 0; fi
+  node=$(usb_node "$UAT_DEV") || return 0
+  pid=$(systemctl show -p MainPID --value readsb 2>/dev/null) || return 0
+  if [[ ! $pid =~ ^[1-9][0-9]*$ || " $(node_holders "$node")" != *" $pid "* ]]; then return 0; fi
+  UAT_WHY="station.yml's dongles.uat names the stick readsb has open, serial $UAT_SERIAL"
+  # shellcheck disable=SC2034  # read by 12-uat-decoder
+  READSB_NODE=$node
+  UAT_SERIAL=
+  UAT_DEV=
+  warn "$UAT_WHY, so there is no 978: that stick stays the 1090 radio's. Correct dongles.uat and dongles.adsb to the serials of the two sticks (sticks in: $(sticks_text))"
+}
+
+# usb_node <sysfs name>: the device node of a USB device, /dev/bus/usb/BBB/DDD.
+usb_node() {
+  local b d
+  b=$(cat "$USB_DEVICES/$1/busnum" 2>/dev/null) || b=
+  d=$(cat "$USB_DEVICES/$1/devnum" 2>/dev/null) || d=
+  [[ $b =~ ^[0-9]+$ && $d =~ ^[0-9]+$ ]] || return 1
+  printf '%s/%03d/%03d\n' "$USB_NODES" "$((10#$b))" "$((10#$d))"
+}
+
+# node_holders <node>: the PIDs that have it open, sorted, on one line.
+node_holders() {
+  find /proc/[0-9]*/fd -maxdepth 1 -lname "$1" 2>/dev/null | cut -d/ -f3 | sort -un | tr '\n' ' ' || true
+}
+
+# stop_if_running <unit>: stop it unless it is stopped already or not loaded. "activating", the
+# wait between restarts, counts as running.
+stop_if_running() {
+  local s
+  s=$(systemctl show -p ActiveState --value "$1" 2>/dev/null) || s=
+  case $s in
+    ''|inactive|failed) ;;
+    *) unit stop "$1" ;;
+  esac
+}

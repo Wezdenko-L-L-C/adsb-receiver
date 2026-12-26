@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 #
-# adsb-writer: archive readsb's BEAST stream to disk, in 10-minute pcap files.
+# adsb-writer: archive readsb's BEAST stream to disk, in 10-minute pcap files; or,
+# with --stream uat-air or uat-ground, dump978's raw 978 MHz lines (978 UAT, below).
 # PLAN §9m ("The archive writer", the storage contract, the writer's unit).
 # Installed by setup/steps/40-archive-writer.sh to /usr/local/bin/adsb-writer
 # (copied, so it runs outside the clone). Runs as adsb-receiver, under
@@ -116,7 +117,45 @@
 #       otherwise SYNCED. Tested in that order. chrony's update interval is
 #       no longer an input (until 2026-11-12: 2 x it + 64 s).
 #
-# Never exits on a lost connection to readsb: it writes `disconnected`, keeps
+# 978 UAT (--stream uat-air|uat-ground; PLAN's "978 UAT", "The archive")
+#   Without --stream, or with --stream beast, nothing in this section applies.
+#   One process per stream, so a fault in a 978 one is not a fault in the 1090 one.
+#   All of the above holds for a 978 stream too, but for this:
+#   - Input: dump978-fa's raw port (127.0.0.1:30978), one message per line. A
+#     record's payload is the line as received, minus its newline; its time is
+#     when the recv() that completed the line returned. The linktype is 148
+#     (DLT_USER1), so a 1090 reader refuses the file.
+#   - uat-air keeps the lines that start with '-', uat-ground those with '+', and
+#     both keep '!' (dump978's own line, sent on each connection). A line of the
+#     other kind is dropped with no event: the other instance has it. Every kept
+#     line starts with one of the three and every event with a lowercase letter.
+#   - resync <bytes skipped, newlines included> <too-long|non-ascii|empty|type=0xNN>
+#     for a line over UAT_LINE_MAX (4096) bytes, not ASCII, empty, or starting
+#     with anything else. As for BEAST, a run of them is one event, with the
+#     first one's reason, written when the next good line of either kind arrives
+#     or the connection ends. No more than UAT_LINE_MAX bytes of a line are ever
+#     held, so a line that never ends costs no memory and at most one event.
+#   - Files: STEM[.N].uat-air.pcap and STEM[.N].uat-ground.pcap, each stream under
+#     its own --archive, and expiry deletes files of its own suffix only.
+#   - start gains stream=<stream> and dump978=<version>, the version from the stamp
+#     setup/steps/12-uat-decoder.sh writes beside its build, or unknown.
+#   - The lock: the process takes --lock itself, before it touches anything, and
+#     exits 1 if another process has it. ⛔ Never recording.lock, which means a
+#     1090 session to setup/update.sh.
+#   - --expire-only: record nothing. Take the lock, delete this stream's closed files, oldest
+#     first, until free space reaches --min-free-gb or none is left, and exit 0 either way: it is
+#     for a rig whose 978 is off, so there is no recording to refuse, and what the drive still
+#     lacks is the 1090 writer's to find. If another process has the lock, that one expires its
+#     own files: nothing is deleted, exit 0. A threshold at or over the size of the whole drive
+#     cannot be meant: nothing is deleted, exit 1. No .part, no event in any file, no
+#     writer.json. setup/steps/42-uat-writer.sh's adsb-uat-expire@.service runs it.
+#   - writer.json gains "stream" and "message_lines_total": the '-' or '+' lines
+#     stored since this process started, never reset by a rotation. '!' lines are
+#     not in it, so a dump978 that keeps restarting does not look like traffic.
+#     It starts again from 0 with the process, which "started_at" and "pid",
+#     taken together, tell apart.
+#
+# Never exits on a lost connection to its source: it writes `disconnected`, keeps
 # its file, retries, and keeps rotating. Never exits on the clock's state.
 # SIGTERM or SIGINT closes the file cleanly and exits 0.
 #
@@ -130,6 +169,7 @@
 
 import argparse
 import errno
+import fcntl
 import json
 import math
 import os
@@ -149,6 +189,7 @@ VERSION = "0.1.0"
 PCAP_MAGIC_NS = 0xA1B23C4D
 PCAP_SNAPLEN = 65535
 LINKTYPE_USER0 = 147
+LINKTYPE_USER1 = 148
 
 ESC = 0x1A
 # Data bytes after the 6-byte counter and the signal byte, by type byte.
@@ -175,6 +216,9 @@ CLOCK_CONF = "/etc/adsb-receiver/clock.conf"
 BOUND_OK_S = 0.020
 HOLDOVER_GPS_S = 96.0    # stratum 1: 2 x 16 s (the refclock's poll) + 64 s
 HOLDOVER_NTP_S = 2112.0  # stratum 2 or more: 2 x 1024 s (chrony's default maxpoll) + 64 s
+
+UAT_LINE_MAX = 4096  # bytes in one dump978 line, its newline not counted
+DUMP978_STAMP = "/var/lib/adsb-receiver/dump978.stamp"  # setup/steps/12-uat-decoder.sh's
 
 SUFFIX = ".beast.pcap"
 PART = ".part"
@@ -287,6 +331,137 @@ class BeastParser:
         return partial, out
 
 
+# --- 978 UAT -------------------------------------------------------------------
+
+
+class UatParser:
+    """Splits dump978's raw output into lines, for one stream: keep is b"-" or b"+".
+
+    The same interface as BeastParser. feed() returns ("frame", line without its
+    newline) or ("resync", bytes_skipped, reason); a line of the other kind is
+    dropped, and ends a run of skipped bytes as a kept one does.
+    ⛔ The bytes come from the radio: self.buf never passes UAT_LINE_MAX.
+    """
+
+    def __init__(self, keep):
+        self.keep = keep
+        self.buf = bytearray()
+        self.over = False  # inside a line already past UAT_LINE_MAX: skip to its newline
+        self.skipped = 0
+        self.skip_reason = None
+
+    def _skip(self, n, reason):
+        if self.skipped == 0:
+            self.skip_reason = reason
+        self.skipped += n
+
+    def _take_resync(self, out):
+        if self.skipped:
+            out.append(("resync", self.skipped, self.skip_reason))
+            self.skipped = 0
+            self.skip_reason = None
+
+    def _line(self, line, out):
+        if not line:
+            self._skip(1, "empty")
+        elif not line.isascii():
+            self._skip(len(line) + 1, "non-ascii")
+        elif line[:1] not in (b"-", b"+", b"!"):
+            self._skip(len(line) + 1, f"type=0x{line[0]:02x}")
+        else:
+            self._take_resync(out)
+            if line[:1] in (self.keep, b"!"):
+                out.append(("frame", line))
+
+    def feed(self, data):
+        out = []
+        i = 0
+        while i < len(data):
+            nl = data.find(b"\n", i)
+            end = len(data) if nl < 0 else nl
+            if self.over:
+                self._skip(end - i, "too-long")
+            elif len(self.buf) + end - i > UAT_LINE_MAX:
+                self._skip(len(self.buf) + end - i, "too-long")
+                self.buf.clear()
+                self.over = True
+            else:
+                self.buf += data[i:end]
+            if nl < 0:
+                break
+            if self.over:
+                self._skip(1, "too-long")
+                self.over = False
+            else:
+                line = bytes(self.buf)
+                self.buf.clear()
+                self._line(line, out)
+            i = nl + 1
+        return out
+
+    def flush(self):
+        """As BeastParser.flush()."""
+        out = []
+        self._take_resync(out)
+        partial = len(self.buf)
+        self.buf.clear()
+        self.over = False
+        return partial, out
+
+
+# --- Streams -------------------------------------------------------------------
+
+
+class Stream:
+    """What differs between the streams. keep is None for BEAST."""
+
+    def __init__(self, name, port, suffix, linktype, state_dir, unit_word, keep=None):
+        self.name = name
+        self.source = ("127.0.0.1", port)
+        self.suffix = suffix
+        self.linktype = linktype
+        self.archive = f"/var/lib/adsb-receiver/archive/{name}"
+        self.status = f"/var/lib/adsb-receiver/{state_dir}/writer.json"
+        self.lock = f"/var/lib/adsb-receiver/{state_dir}/writer.lock" if keep else None
+        self.unit_word = unit_word  # what the journal calls its records
+        self.keep = keep
+        # CLOSED_RE's shape, for this stream's suffix.
+        self.closed_re = CLOSED_RE if keep is None else re.compile(
+            r"^(\d{8}T\d{6}Z)(?:\.\d+)?" + re.escape(suffix) + r"(?:(?:\.\d+)?\.torn)?$")
+
+    def parser(self):
+        return BeastParser() if self.keep is None else UatParser(self.keep)
+
+
+BEAST = Stream("beast", 30005, SUFFIX, LINKTYPE_USER0, "writer", "frames")
+STREAMS = {s.name: s for s in (
+    BEAST,
+    Stream("uat-air", 30978, ".uat-air.pcap", LINKTYPE_USER1, "uat-air-writer", "lines", b"-"),
+    Stream("uat-ground", 30978, ".uat-ground.pcap", LINKTYPE_USER1, "uat-ground-writer", "lines", b"+"),
+)}
+
+
+LOCK_HELD = -1  # never a descriptor
+
+
+def take_lock(path, held=None):
+    """Take the instance's lock for the life of the process. Returns its fd, or None, said in
+    the journal; held instead of None when the reason is that another process has it. Not
+    blocking: the unit's Restart= retries, and a wait would look like a start."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o660)
+    except OSError as e:
+        log(f"cannot open the lock {path}: {e}")
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        log(f"cannot take the lock {path}: {e}. Is another writer for this stream running?")
+        return held if isinstance(e, BlockingIOError) else None
+    return fd
+
+
 # --- Probes: chrony and gpsd ------------------------------------------------------
 
 
@@ -388,6 +563,19 @@ def readsb_version(run=subprocess.run, binary=READSB_BIN):
         return "unknown"
     m = re.search(r"(?<![\w.])v?\d+\.\d+(?:\.\d+)*(?:[-+~][0-9A-Za-z.~+-]*)?", out)
     return m.group(0) if m else "unknown"
+
+
+def dump978_version(path=DUMP978_STAMP):
+    """dump978-fa's version for the start event's dump978= key, from the "version" line of the
+    stamp step 12 writes. "unknown" when it cannot be read. Never raises. ℹ️ The running
+    dump978 names its own version in the '!' line, which the archive keeps."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(4096)
+    except OSError:
+        return "unknown"
+    m = re.search(r"^version ([0-9A-Za-z.+~-]{1,64})$", text, re.M)
+    return m.group(1) if m else "unknown"
 
 
 def probe_clock(now_s=time.time, run=subprocess.run):
@@ -511,12 +699,12 @@ def fsync_dir(path):
         os.close(fd)
 
 
-def variant(directory, stem, n):
+def variant(directory, stem, n, suffix=SUFFIX):
     """STEM.beast.pcap for n == 0, else STEM.n.beast.pcap."""
-    return os.path.join(directory, stem + (f".{n}" if n else "") + SUFFIX)
+    return os.path.join(directory, stem + (f".{n}" if n else "") + suffix)
 
 
-def link_noclobber(src, directory, stem, n):
+def link_noclobber(src, directory, stem, n, suffix=SUFFIX):
     """Give src its final name without ever replacing a file: os.link fails
     with EEXIST if the name is taken, atomically, and the next .N is tried;
     then the .part name is unlinked. Chosen over an exists-check and rename
@@ -525,7 +713,7 @@ def link_noclobber(src, directory, stem, n):
     then renames the .part to .torn, a duplicate of a closed file. Data is
     duplicated, never lost. Returns the final path."""
     while True:
-        dst = variant(directory, stem, n)
+        dst = variant(directory, stem, n, suffix)
         try:
             os.link(src, dst)
         except FileExistsError:
@@ -558,7 +746,8 @@ class Writer:
 
     def __init__(self, archive, min_free_bytes, status_path=None, clock_ns=time.time_ns,
                  statvfs=os.statvfs, probe=None, source="", clock_probe=None,
-                 monotonic=time.monotonic, max_offset_ms=None):
+                 monotonic=time.monotonic, max_offset_ms=None, stream=BEAST):
+        self.stream = stream
         self.archive = archive
         self.min_free = min_free_bytes
         self.status_path = status_path
@@ -594,6 +783,9 @@ class Writer:
             "current_file": None, "frames_in_file": 0,
             "last_clock": None, "clock": None, "last_expired": [],
         }
+        if stream.keep is not None:
+            self.status["stream"] = stream.name
+            self.status["message_lines_total"] = 0  # this process's; no rotation resets it
 
     # Records
 
@@ -614,6 +806,8 @@ class Writer:
     def frame(self, ts_ns, raw):
         self._record(ts_ns, raw)
         self.frames += 1
+        if self.stream.keep is not None and raw[:1] == self.stream.keep:
+            self.status["message_lines_total"] += 1
 
     # Opening, closing, rotating
 
@@ -628,7 +822,7 @@ class Writer:
             if not os.path.isdir(self.dir):
                 made = True
                 os.makedirs(self.dir, exist_ok=True)  # 2770 by UMask and setgid inheritance
-            part = variant(self.dir, self.stem, n) + PART
+            part = variant(self.dir, self.stem, n, self.stream.suffix) + PART
             try:
                 fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
                 break
@@ -643,7 +837,8 @@ class Writer:
         self.n = n
         self.part = part
         self.fh = os.fdopen(fd, "wb", buffering=64 * 1024)
-        self.fh.write(struct.pack("<IHHiIII", PCAP_MAGIC_NS, 2, 4, 0, 0, PCAP_SNAPLEN, LINKTYPE_USER0))
+        self.fh.write(struct.pack("<IHHiIII", PCAP_MAGIC_NS, 2, 4, 0, 0, PCAP_SNAPLEN,
+                                  self.stream.linktype))
         self.interval = now // ROTATE_NS
         self.frames = 0
         for ts, payload in self.pending:
@@ -670,10 +865,10 @@ class Writer:
         size = os.fstat(self.fh.fileno()).st_size
         self.fh.close()
         self.fh = None
-        final = link_noclobber(self.part, self.dir, self.stem, self.n)
+        final = link_noclobber(self.part, self.dir, self.stem, self.n, self.stream.suffix)
         fsync_dir(self.dir)
         rel = os.path.relpath(final, self.archive)
-        log(f"closed {rel}: {self.frames} frames, {size} bytes")
+        log(f"closed {rel}: {self.frames} {self.stream.unit_word}, {size} bytes")
         self.part = None
         self.status["current_file"] = None
         return final
@@ -829,7 +1024,7 @@ class Writer:
             except (FileNotFoundError, NotADirectoryError):
                 continue  # removed since the test above (a live pull's prune)
             for name in names:
-                m = CLOSED_RE.match(name)
+                m = self.stream.closed_re.match(name)
                 if m:
                     found.append((m.group(1), name, os.path.join(d, name)))
         found.sort()
@@ -858,19 +1053,21 @@ class Writer:
         total = sum(b for names, nlink, b in inodes.values() if names >= nlink)
         return files, total
 
-    def expire(self, keep=None):
+    def expire(self, keep=None, partial=False):
         """Check first, delete nothing: if deleting every file it may (expirable)
         cannot bring free space up to the threshold, raise OutOfSpace having
         deleted nothing. Otherwise delete the oldest of them until free space
         reaches the threshold. Never deletes keep (the file the current rotation
-        just closed) or a .part."""
+        just closed) or a .part.
+        partial, for --expire-only alone: a threshold out of reach stops nothing. It
+        deletes the oldest until the threshold is met or no file is left."""
         free = self.free_bytes()
         if free >= self.min_free:
             return []
         candidates, total = self.expirable(keep)
         spared = (f", sparing the file just closed ({os.path.relpath(keep, self.archive)})"
                   if keep else "")
-        if free + total < self.min_free:
+        if free + total < self.min_free and not partial:
             raise OutOfSpace(
                 f"{free} bytes free in {self.archive} and {total} bytes expirable "
                 f"({len(candidates)} closed files{spared}): {free + total} bytes at most, "
@@ -879,6 +1076,8 @@ class Writer:
         touched = set()
         while free < self.min_free:
             if not candidates:
+                if partial:
+                    break
                 # The check said the threshold was reachable; the drive disagreed
                 # (another writer, or reserved blocks under f_bavail).
                 self.status["last_expired"] = expired or self.status["last_expired"]
@@ -970,8 +1169,8 @@ def disconnect_reason(exc):
 
 
 def run(writer, host, port, stop):
-    """Read the BEAST stream into the writer until stop.reason is set."""
-    parser = BeastParser()
+    """Read the writer's stream into it until stop.reason is set."""
+    parser = writer.stream.parser()
     sock = None
     up = None  # None: no attempt yet; then True or False
     next_try = 0.0
@@ -1061,24 +1260,95 @@ def parse_hostport(s):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="adsb-writer",
-        description="Archive readsb's BEAST stream into 10-minute pcap files (PLAN §9m).")
+        description="Archive readsb's BEAST stream, or one of dump978's two 978 streams,"
+                    " into 10-minute pcap files (PLAN §9m).")
     ap.add_argument("--version", action="version", version=f"adsb-writer {VERSION}")
-    ap.add_argument("--source", type=parse_hostport, default=("127.0.0.1", 30005),
-                    metavar="HOST:PORT", help="readsb's BEAST output (default 127.0.0.1:30005)")
-    ap.add_argument("--archive", default="/var/lib/adsb-receiver/archive/beast",
-                    help="directory the date directories go in (default %(default)s)")
+    ap.add_argument("--stream", choices=sorted(STREAMS), default="beast",
+                    help="what to record; the defaults below follow it (default %(default)s)")
+    ap.add_argument("--source", type=parse_hostport, metavar="HOST:PORT",
+                    help="readsb's BEAST output (default 127.0.0.1:30005), or dump978's raw"
+                         " port (default 127.0.0.1:30978)")
+    ap.add_argument("--archive",
+                    help="directory the date directories go in"
+                         " (default /var/lib/adsb-receiver/archive/<stream>)")
     ap.add_argument("--min-free-gb", type=float, required=True,
                     help="expire the oldest closed files while free space is below this many GiB")
-    ap.add_argument("--status", default="/var/lib/adsb-receiver/writer/writer.json",
-                    help="status file, rewritten whole (default %(default)s)")
+    ap.add_argument("--status",
+                    help="status file, rewritten whole (default /var/lib/adsb-receiver/writer/"
+                         "writer.json, or <stream>-writer/writer.json for a 978 stream)")
+    ap.add_argument("--lock",
+                    help="978 streams only: this instance's lock file (default /var/lib/"
+                         "adsb-receiver/<stream>-writer/writer.lock)")
     ap.add_argument("--no-position", action="store_true",
                     help="do not ask gpsd for a position at start and at each rotation")
+    ap.add_argument("--expire-only", action="store_true",
+                    help="978 streams only: record nothing; delete the oldest closed files until"
+                         " free space reaches --min-free-gb or none is left, then exit")
     a = ap.parse_args(argv)
     if a.min_free_gb < 0:
         ap.error("--min-free-gb must not be negative")
+    stream = STREAMS[a.stream]
+    if a.lock is not None and stream.lock is None:
+        ap.error("--lock is for a 978 stream; adsb-writer.service's flock holds the 1090 one")
+    if a.expire_only and stream.keep is None:
+        ap.error("--expire-only is for a 978 stream; the 1090 one is expired by its own writer")
+    a.source = a.source or stream.source
+    a.archive = stream.archive if a.archive is None else a.archive
+    a.status = stream.status if a.status is None else a.status
     if not os.path.isdir(a.archive):
-        log(f"{a.archive} is not a directory. Is the archive drive mounted? (archive-preflight creates beast/)")
+        log(f"{a.archive} is not a directory. Is the archive drive mounted?"
+            f" (archive-preflight creates {stream.name}/)")
         return 1
+    # Before the status file and the archive, which a second instance must not touch. The fd is
+    # kept in a local for the process's life; the kernel drops the lock with the process.
+    if a.expire_only:
+        lock_fd = take_lock(a.lock or stream.lock, held=LOCK_HELD)
+        if lock_fd is None:
+            return 1
+        if lock_fd == LOCK_HELD:
+            log("nothing was deleted: the process with the lock expires this stream's files")
+            return 0
+        try:
+            return expire_only(a, stream)
+        finally:
+            os.close(lock_fd)
+    lock_fd = None
+    if stream.lock is not None:
+        lock_fd = take_lock(a.lock or stream.lock)
+        if lock_fd is None:
+            return 1
+    try:
+        return record(a, stream)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+
+def expire_only(a, stream, statvfs=os.statvfs):
+    """main() with --expire-only, once the lock is held. The Writer gets no status path and no
+    probe, and no file is opened, so the events expire() queues are dropped with it."""
+    w = Writer(a.archive, int(a.min_free_gb * GIB), statvfs=statvfs, stream=stream)
+    try:
+        st = statvfs(a.archive)
+        size = st.f_blocks * st.f_frsize
+        if w.min_free >= size:
+            log(f"NOTHING WAS DELETED: --min-free-gb ({w.min_free} bytes) is not under the size of"
+                f" the whole drive ({size} bytes), so no deletion could reach it. Correct"
+                " archive.min_free_gb in station.yml, or use a larger drive")
+            return 1
+        gone = w.expire(partial=True)
+        free = w.free_bytes()
+    except OSError as e:
+        # The drive went, or cannot be read or written. What was deleted before it is logged.
+        log(f"stopped expiring {a.archive}: {e}")
+        return 1
+    log(f"{stream.name}: expired {len(gone)} files; {free} bytes free, "
+        f"{'under' if free < w.min_free else 'at or over'} the threshold of {w.min_free}")
+    return 0
+
+
+def record(a, stream):
+    """main(), once the options are settled and the lock, if any, is held."""
 
     def probes():
         lines = [probe_clock()]
@@ -1095,10 +1365,13 @@ def main(argv=None):
         log(f"{CLOCK_CONF} is absent or has no valid max_offset_ms: clock events are not written"
             " for the error bound crossing it (the other clock triggers stand)")
     w = Writer(a.archive, int(a.min_free_gb * GIB), status_path=a.status, probe=probes,
-               source=f"{host}:{port}", clock_probe=probe_clock, max_offset_ms=max_ms)
+               source=f"{host}:{port}", clock_probe=probe_clock, max_offset_ms=max_ms,
+               stream=stream)
     start = (f"start adsb-writer {VERSION} source={host}:{port} archive={a.archive} "
              f"min_free_gb={a.min_free_gb:g} position={'off' if a.no_position else 'on'} "
              f"python={sys.version.split()[0]} readsb={readsb_version()}")
+    if stream.keep is not None:
+        start += f" stream={stream.name} dump978={dump978_version()}"
     log(f"start {VERSION}: source {host}:{port}, archive {a.archive}, min free {a.min_free_gb:g} GiB")
     try:
         w.begin(start)

@@ -10,9 +10,10 @@ own sake.*
 | Radio | Rig | Why there |
 |---|---|---|
 | **Airband / ATC audio** | 🎒 **Portable** | The audio only earns its keep next to whatever else you are recording. Tower audio captured at home matches nothing you shot |
-| **ACARS / VDL2** | 🏠 **Stationary** | Value comes from **continuous** harvesting — months of registrations accumulating into a cross-reference. A few hours in the field is a rounding error |
+| **ACARS / VDL2** | 🏠 **Stationary** | Value comes from **continuous** harvesting — months of registrations accumulating into a cross-reference. A few hours in the field is a rounding error. *Corrected 2026-12-25: 📋 planned; the 🏠 stationary's second radio is 978 UAT, the next row* |
+| **978 UAT** | 🏠 **Stationary** | *Added 2026-12-25:* the second radio there, ahead of VDL2. `setup/steps/12-uat-decoder.sh` installs its decoder where `station.yml` sets `dongles.uat` ([BUILD.md §3d](BUILD.md#3d--the-second-radio--either-rig)) |
 
-➡️ **~~So neither rig runs three dongles.~~** Portable is 1090 + airband; stationary is 1090 + VDL2.
+➡️ **~~So neither rig runs three dongles.~~** Portable is 1090 + airband; stationary is 1090 + ~~VDL2~~ 978 UAT *(corrected 2026-12-25)*.
 [§5](#5-what-a-second-dongle-does-to-the-pi) applies to both at two dongles, and bites hardest if
 you ever stack a third.
 *Corrected 2026-10-10: a stationary site may run several; the real limit is CPU, about three radios
@@ -35,7 +36,8 @@ order: [BUILD.md §8](BUILD.md#8-build-order) step 5.
 | 🎒 Portable | 1 | 1090 MHz | `readsb` |
 | 🎒 Portable | 2 | 118–137 MHz airband | `rtl_airband` |
 | 🏠 Stationary | 1 | 1090 MHz | `readsb` |
-| 🏠 Stationary | 2 | 136.650–136.975 VDL2 | `dumpvdl2` |
+| 🏠 Stationary | 2 | 978 MHz UAT *(corrected 2026-12-25; was VDL2)* | `dump978-fa` |
+| 🏠 Stationary | 📋 later | 136.650–136.975 VDL2 | `dumpvdl2` |
 
 ⚠️ **A general-purpose dongle is a good VHF radio and a middling 1090 one.** The **V4** improves on
 the V3 here — its triple-tuned R828D front end notches broadcast FM and DAB, which is most of what
@@ -97,6 +99,10 @@ needing new machinery.
 ---
 
 ## 4. ACARS / VDL2 — a second witness to the tail number (stationary)
+
+*Corrected 2026-12-25: 📋 planned, not built. The 🏠 stationary's second radio is 978 UAT ([§1](#1-each-radio-is-its-own-dongle)),
+and VDL2 is a later slot there, on a dongle of its own. No step installs `dumpvdl2` or reads the
+template's `dongles.vhf` key. Why it is worth having stands, below.*
 
 "ARINC messages" in practice means **ACARS**, carried over four bearers with very different yields:
 

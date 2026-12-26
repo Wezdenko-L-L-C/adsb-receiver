@@ -40,7 +40,9 @@
 #     and systemctl stop of the maintenance window (step 58's unit) and of this old one. adsb-receiver is in the group by its primary GID (step
 #     05), and it is the user that parses data from the sky, so the rule excludes it by name; the
 #     writer's unit also runs with NoNewPrivileges=yes (step 40), so sudo cannot work from it
-#     whatever any rule says. Checked with visudo -cf before it is installed: a sudoers.d file that
+#     whatever any rule says. adsb-uat, the 978 writers' user, is excluded by name too: it is
+#     not in the group, but its unit is given it (step 42), and sudo goes by the groups a
+#     process has. Checked with visudo -cf before it is installed: a sudoers.d file that
 #     does not parse makes sudo refuse everyone.
 #   - rsync, which the pull runs on this end, in both its modes.
 # The pull itself runs on the workstation: tools/pull-archive. Only its --end-session opens the
@@ -73,6 +75,7 @@ done
 
 GROUP_NAME=adsb-operator
 SERVICE_USER=adsb-receiver
+UAT_USER=adsb-uat   # step 42's, on a rig with 978; a name sudo does not know excludes nobody
 WINDOW=adsb-pull-window.service
 NEW_WINDOW=adsb-maintenance-window.service   # step 58's (the header)
 WRITER=adsb-writer.service
@@ -168,8 +171,8 @@ render_sudoers() {
 # Rendered by setup/steps/60-portable-pull.sh. Do not edit; re-run the step. PLAN §9m.
 # Exactly four commands, no wildcards: start and stop the maintenance window, under its name and,
 # until round 2 of the rename (#33 A4), its old one. Not for $SERVICE_USER, a member by its
-# primary group, which runs the writer.
-%$GROUP_NAME,!$SERVICE_USER ALL=(root) NOPASSWD: $SYSTEMCTL start $NEW_WINDOW, $SYSTEMCTL stop $NEW_WINDOW, $SYSTEMCTL start $WINDOW, $SYSTEMCTL stop $WINDOW
+# primary group, which runs the writer, nor for $UAT_USER, whose unit is given the group.
+%$GROUP_NAME,!$SERVICE_USER,!$UAT_USER ALL=(root) NOPASSWD: $SYSTEMCTL start $NEW_WINDOW, $SYSTEMCTL stop $NEW_WINDOW, $SYSTEMCTL start $WINDOW, $SYSTEMCTL stop $WINDOW
 EOF
 }
 
@@ -273,7 +276,7 @@ verify() {
     listing=$(sudo -l -U "$SERVICE_USER" $cmd 2>&1) || rc=$?
     printf '%s\n----\n' "${listing:-(no output)}"
     if ((rc == 0)); then
-      die "sudo lets $SERVICE_USER, the writer's user, run '$cmd'; the rule must exclude it (%$GROUP_NAME,!$SERVICE_USER)"
+      die "sudo lets $SERVICE_USER, the writer's user, run '$cmd'; the rule must exclude it (%$GROUP_NAME,!$SERVICE_USER,!$UAT_USER)"
     fi
     if ((rc != 1)) || grep -q '^sudo:' <<<"$listing" \
        || ! { [[ -z ${listing//[[:space:]]/} ]] || grep -qi 'is not allowed to run' <<<"$listing"; }; then

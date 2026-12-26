@@ -488,8 +488,8 @@ EOF
   #      this repo reads them (2026-10-10); removing them is not ruled.
   #    A rig with the old file gets this one on its next run:
   #    install_if_changed finds it changed and installs it, and
-  #    readsb_restart_reason's mtime check finds it newer than the running
-  #    readsb and restarts it. What a rig showed when it did is recorded in
+  #    install_readsb_service restarts readsb because this run changed it.
+  #    What a rig showed when it did is recorded in
   #    PLAN §5, #30's ruling 2, not here (PLAN §9c: no script carries a record
   #    of a run).
   # ⭐ NET_OPTIONS' --net-connector 127.0.0.1,2947,gpsd_in: readsb follows the
@@ -517,8 +517,8 @@ EOF
   #      suppressConnectError()). No silent_fail token: it would also hide a
   #      gpsd failure on the portable.
   #    A rig with the old file gets this one as it got the 2026-10-10 change:
-  #    install_if_changed installs it, and readsb_restart_reason's mtime check
-  #    restarts readsb.
+  #    install_if_changed installs it, and install_readsb_service restarts
+  #    readsb because this run changed it.
   # ℹ️ JSON_OPTIONS: under gpsd_in there is no range outline. readsb disables
   #    outline.json when no location is valid at startup (readsb.c, around
   #    line 2660), and a gpsd fix only comes after startup, so no outline is
@@ -572,12 +572,35 @@ opened_serial() {
   printf '%s\n' "${sn%)*}"
 }
 
+# redate_if_ahead <file>: a file dated ahead of the clock (the clock was ahead
+# when it was written) is given the time now, and REDATED is set to 1. Left as
+# it was, it would be later than every start until the clock passed it, and no
+# restart would clear that.
+REDATED=0
+redate_if_ahead() {
+  local t
+  t=$(stat -c %Y -- "$1")
+  if ((t > $(date +%s))); then
+    guard_path "$1"
+    log "$1 is dated ahead of the clock ($(date -u -d "@$t" +%Y-%m-%dT%H:%M:%SZ)); giving it the time now"
+    run touch -- "$1"
+    REDATED=1
+  fi
+}
+
 # readsb_restart_reason: print why the running readsb is stale, or nothing.
 # Its stdout is the reason, so nothing else may print there.
 # Read from observable state, so a run that died between installing and
 # restarting is caught by the next run (PLAN §9f: restart only on a change).
+# A file time ahead of the clock is skipped: it cannot be compared with the
+# start, and the verify, which changes nothing on disk, reads this too. The
+# install gives such a file the time now first (redate_if_ahead), so after an
+# install one is ahead only if the clock was stepped back in between. The next
+# run then restarts readsb once: it gives the file the time now if it is still
+# ahead, and otherwise finds it later than readsb's start. ⚠️ A verify that runs
+# after the clock has passed that time again finds the same, and fails.
 readsb_restart_reason() {
-  local pid exe etimes start f gid want inv jrn line sn
+  local pid exe etimes now changed f gid want inv jrn line sn
   pid=$(systemctl show -p MainPID --value readsb 2>/dev/null) || pid=0
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0   # not running: the caller starts it
   exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
@@ -587,10 +610,11 @@ readsb_restart_reason() {
   fi
   etimes=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ') || etimes=
   if [[ $etimes =~ ^[0-9]+$ ]]; then
-    start=$(($(date +%s) - etimes))
     for f in "$UNIT_FILE" "$DROPIN" "$DEFAULTS"; do
       [[ -e $f ]] || continue
-      if (($(stat -c %Y "$f") > start)); then
+      changed=$(stat -c %Y "$f")
+      now=$(date +%s)
+      if ((changed > now - etimes && changed <= now)); then
         echo "$f changed after readsb (PID $pid) started"
         return 0
       fi
@@ -622,7 +646,7 @@ readsb_restart_reason() {
 }
 
 install_readsb_service() {
-  local frag reload state reason='' units_changed=0
+  local frag reload state reason='' units_changed=0 units_redated files_changed f
   render_readsb
   install_if_changed "$WORK/readsb.service" "$UNIT_FILE" 0644 root:root
   units_changed=$CHANGED
@@ -636,15 +660,25 @@ install_readsb_service() {
   install_if_changed "$WORK/readsb.dropin" "$DROPIN" 0644 root:root
   if ((CHANGED)); then units_changed=1; fi
   install_if_changed "$WORK/readsb.default" "$DEFAULTS" 0644 root:root
+  files_changed=$((units_changed || CHANGED))
+  REDATED=0
+  for f in "$UNIT_FILE" "$DROPIN"; do redate_if_ahead "$f"; done
+  units_redated=$REDATED
+  redate_if_ahead "$DEFAULTS"
+  # File times and ps count whole seconds: a restart in the second of the new
+  # time could read as a start before it.
+  if ((REDATED)); then sleep 1; fi
 
-  # A daemon-reload whenever this run changed the unit or the drop-in, and
-  # whenever systemd says it needs one. NeedDaemonReload covers drop-ins too: a
+  # A daemon-reload whenever this run changed or re-dated the unit or the
+  # drop-in, and whenever systemd says it needs one. A re-dated one is not left
+  # to NeedDaemonReload: systemd compares the file's time with the one it
+  # loaded, so moving it back can turn a yes into a no. The defaults file needs
+  # none: it is read at each start. NeedDaemonReload covers drop-ins too: a
   # loaded unit reports yes when one is added or changed (seen on systemd 259,
-  # 2026-10-05; unverified on 257). A changed drop-in restarts readsb through
-  # readsb_restart_reason.
+  # 2026-10-05; unverified on 257). A changed drop-in restarts readsb below.
   frag=$(systemctl show -p FragmentPath --value readsb 2>/dev/null) || frag=
   reload=$(systemctl show -p NeedDaemonReload --value readsb 2>/dev/null) || reload=
-  if ((units_changed)) || [[ $frag != "$UNIT_FILE" || $reload == yes ]]; then
+  if ((units_changed || units_redated)) || [[ $frag != "$UNIT_FILE" || $reload == yes ]]; then
     run systemctl daemon-reload
     if [[ $frag != "$UNIT_FILE" ]]; then
       reason="systemd had readsb loaded from '${frag:-nothing}', not $UNIT_FILE"
@@ -673,6 +707,9 @@ install_readsb_service() {
       return 0 ;;
   esac
   [[ -n $reason ]] || reason=$(readsb_restart_reason)
+  # Whatever the files' times say: the clock may be stepped back during a run.
+  if [[ -z $reason ]] && ((files_changed)); then reason="this run changed its unit, drop-in or defaults"; fi
+  if [[ -z $reason ]] && ((REDATED)); then reason="its unit, drop-in or defaults was dated ahead of the clock"; fi
   if [[ -n $reason ]]; then
     log "restarting readsb: $reason"
     unit restart readsb
@@ -1121,7 +1158,7 @@ verify() {
   if systemctl is-active --quiet readsb; then
     reason=$(readsb_restart_reason)
     [[ -z $reason ]] || die "$reason; run this step without --verify, which restarts it"
-    pass "readsb runs the installed binary, with the current unit, drop-in and defaults, in plugdev"
+    pass "readsb runs the installed binary, in plugdev, and nothing shows it on an older unit, drop-in or defaults"
   fi
 
   # The radio streams: aircraft.json's clock moves, and the sample counter

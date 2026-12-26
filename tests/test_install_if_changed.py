@@ -26,7 +26,7 @@ STEPS = ROOT / "setup/steps"
 LIB = ROOT / "setup/lib.sh"
 # The copies that install by a temporary file and a rename: every one, since #51 I61.
 STAGED = {"05-config", "10-decoder", "12-uat-decoder", "15-stationary-position", "20-portable-clock",
-          "20-stationary-clock", "30-archive-drive", "40-archive-writer", "45-uploader",
+          "20-stationary-clock", "30-archive-drive", "40-archive-writer", "42-uat-writer", "45-uploader",
           "50-updater", "58-maintenance-window", "60-portable-pull", "70-window-opener",
           "75-stationary-health", "80-portable-slate"}
 NAME = re.compile(r"^\.f\.conf\.adsb-new\.[A-Za-z0-9]{10}~$")

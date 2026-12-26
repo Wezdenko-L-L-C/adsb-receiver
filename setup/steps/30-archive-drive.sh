@@ -376,6 +376,14 @@ install_trim() {
 install_drive_dirs() {
   mountpoint -q "$MP" || die "$MP is not mounted; check: systemctl status '$MOUNT_UNIT'"
   local d path
+  guard_path "$MP"
+  # The drive's top directory is root's alone to write, or another account could swap an entry of it
+  # under the commands below; and open to all to enter, or the writers could not reach their
+  # directories (read as well is mkfs's own 0755). The owner first, since an owner could undo the
+  # mode. archive-preflight makes the same repair, for a drive that no step has seen.
+  if [[ $(stat -c '%U:%G' "$MP") != root:root ]]; then run chown root:root "$MP"; fi
+  if (((8#$(stat -c '%a' "$MP") & 8#077) != 8#055)); then run chmod go-w,a+rx "$MP"; fi
+  log "$MP: $(stat -c '%U:%G %a' "$MP")"
   for d in beast spool; do
     path=$MP/$d
     guard_path "$path"
@@ -500,6 +508,21 @@ check_trim() {
   [[ $en == enabled ]] || die "fstrim.timer is not enabled; run this step without --verify"
   [[ $ac == active ]] || die "fstrim.timer is not active; run this step without --verify"
   pass "the weekly fstrim.timer is enabled and active, and its service also trims $MP"
+}
+
+# check_top_dir <archive-preflight's exit code>: the drive's top directory is as install_drive_dirs and
+# the preflight leave it. After a preflight that was not ready (2) it only warns: that run may have
+# stopped before its repair, and 2 passes the install tier.
+check_top_dir() {
+  local top
+  top=$(stat -c '%U:%G %a' "$MP") || true
+  if [[ ${top% *} == root:root ]] && (((8#${top#* } & 8#077) == 8#055)); then
+    pass "$MP is root:root ${top#* }: root's alone to write, open to all to read and enter"
+  elif (($1 == 2)); then
+    warn "$MP is '${top:-unreadable}', not root:root with read and enter alone for group and others (755), and archive-preflight was not ready; see its output above"
+  else
+    die "$MP is '${top:-unreadable}', not root:root with read and enter alone for group and others (755); run this step without --verify"
+  fi
 }
 
 # The install tier (PLAN §9c): the drive is mounted, wired and writable. Nothing
@@ -634,6 +657,8 @@ verify() {
        pass "archive-preflight ran (exit 2 passes the install tier, PLAN §9c)" ;;
     *) die "archive-preflight could not run its check (exit $rc); see its output above" ;;
   esac
+  # After the preflight, which repairs it.
+  check_top_dir "$rc"
 
   log "journalctl -b -u 'systemd-fsck@*' --no-pager (raw output follows)"
   journalctl -b -u 'systemd-fsck@*' --no-pager 2>&1 || true

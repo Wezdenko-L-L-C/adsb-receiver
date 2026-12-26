@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# tools/adsb-extract, on files written by bin/adsb-writer from synthesized frames.
+# tools/adsb-extract, on files written by bin/adsb-writer from synthesized frames,
+# and on 978 files built here from synthesized lines.
 
+import contextlib
 import io
 import os
+import struct
+import subprocess
+import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
-from _load import FakeClock, beast, extract, utc_ns, writer as W
+from _load import ROOT, FakeClock, beast, extract, utc_ns, writer as W
 
 SHORT = bytes([0x5D, 1, 2, 3, 4, 5, 6])
 
@@ -382,6 +388,236 @@ class ExtractTest(unittest.TestCase):
     def test_decode_and_check_exclude_each_other_and_dir_time(self):
         import contextlib
         for argv in (["--decode", "a", "--check", "b"], ["d", "2026-10-04T12:00:00Z", "--decode", "a"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                extract.main(argv)
+            self.assertEqual(cm.exception.code, 2, argv)
+
+
+T0 = utc_ns(2026, 12, 25, 12, 0, 0) // 10**9  # the interval's start, in seconds
+
+
+def uat_line(aa=0xABC123, ptype=1, chars=68, t=T0 + 60, tail=None):
+    """An air line as dump978 writes it: synthetic, zeros after the address."""
+    digits = f"{ptype << 3:02x}{aa:06x}".ljust(chars, "0")
+    return f"-{digits};".encode() + (f"rs=1;rssi=-12.3;t={t:.3f};".encode() if tail is None else tail)
+
+
+def ground_line(t=T0 + 60, chars=864):
+    return f"+{'3c' * (chars // 2)};rssi=-20.1;t={t:.3f};".encode()
+
+
+META = b"!fecfix=1;program=dump978-fa;version=v11.1;"
+CLOCK = b"clock ref=47505300 name=GPS stratum=1 state=SYNCED ref_age_s=3 bound_ms=0.010"
+
+
+class UatTest(unittest.TestCase):
+    """978 files (linktype 148), written here record by record."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def file(self, payloads, name="20261225T120000Z.uat-air.pcap", linktype=148, cut=0):
+        data = struct.pack("<IHHiIII", 0xA1B23C4D, 2, 4, 0, 0, 65535, linktype)
+        for p in payloads:
+            data += struct.pack("<IIII", T0 + 60, 0, len(p), len(p)) + p
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "wb") as fh:
+            fh.write(data[:len(data) - cut])
+        return path
+
+    def judge(self, payloads, **kw):
+        out = io.StringIO()
+        return extract.decode_files([self.file(payloads, **kw)], out), out.getvalue()
+
+    def assert_fails(self, reason, payloads, **kw):
+        status, text = self.judge(payloads, **kw)
+        self.assertEqual(status, 1, text)
+        self.assertIn(reason, text.split("!! FAILS: ", 1)[-1], text)
+        return text
+
+    def assert_passes(self, payloads, **kw):
+        status, text = self.judge(payloads, **kw)
+        self.assertEqual(status, 0, text)
+        self.assertNotIn("FAILS", text)
+        return text
+
+    GROUND = "20261225T120000Z.uat-ground.pcap"
+
+    def test_a_clean_air_file(self):
+        text = self.assert_passes([
+            b"start adsb-writer 0.1.0 stream=uat-air dump978=11.1", CLOCK, META,
+            uat_line(0xABC123), uat_line(0xABC123, ptype=0, chars=36), uat_line(0xDEF456, ptype=31),
+            uat_line(0xDEF456, tail=f"t={T0}.000;".encode())])  # rs= and rssi= left out at 0
+        self.assertIn(": 978 uat-air: 7 records, 4 air lines, 0 ground lines, 1 '!' lines, 2 events, "
+                      "2 addresses; complete\n", text)
+        self.assertIn("978 total: 1 file(s), 0 failing, 0 with no messages; 4 air and 0 ground lines; "
+                      "2 distinct addresses across the set\n", text)
+        self.assertNotIn("\ntotal:", text)  # no 1090 totals line for 978 files alone
+        self.assertNotIn("abc123", text.lower())
+        self.assertNotIn("def456", text.lower())
+
+    def test_a_clean_ground_file(self):
+        text = self.assert_passes([b"start x 1 stream=uat-ground", META, ground_line()], name=self.GROUND)
+        self.assertIn("978 uat-ground: 3 records, 0 air lines, 1 ground lines", text)
+
+    def test_a_line_of_the_other_stream_fails(self):
+        self.assert_fails("'+' line in a uat-air file: 1 (first: record 2)", [uat_line(), ground_line()])
+        self.assert_fails("'-' line in a uat-ground file: 1 (first: record 1)", [uat_line()], name=self.GROUND)
+
+    def test_a_wrong_hex_length_fails(self):
+        for p in (uat_line(chars=66), uat_line(chars=864), uat_line(chars=37)):
+            self.assert_fails("line of a wrong hex length", [p])
+        for chars in (68, 862):
+            self.assert_fails("line of a wrong hex length", [ground_line(chars=chars)], name=self.GROUND)
+
+    def test_a_payload_type_that_disagrees_with_the_length_fails(self):
+        for p in (uat_line(ptype=0, chars=68), uat_line(ptype=1, chars=36)):
+            text = self.assert_fails("air line whose payload type disagrees with its length: 1", [p])
+            self.assertIn(" 0 addresses;", text)  # not counted from a line that fails
+
+    def test_a_line_not_in_the_form_fails_and_is_not_printed(self):
+        good = uat_line()
+        for p in (b"-", b"-;", good[:-1], good + b"\n", good + b"\x1b[31m", good.replace(b"abc", b"ABC"),
+                  good + b"x=1;", good.replace(b"rs=1", b"rs=-1"), good.replace(b"-12.3", b"nan"),
+                  b"-" + b"0" * 5000 + b";t=1.000;", b"!", b"!junk", b"!a=\x1b[31m;", b"!a=" + b"b" * 5000 + b";"):
+            with self.subTest(p=p[:80]):
+                text = self.assert_fails("line not in dump978's form: 1 (first: record 2)", [good, p])
+                self.assertNotIn("\x1b", text)
+                self.assertNotIn(p.decode("ascii"), text) if len(p) > 2 else None
+
+    def test_a_record_neither_line_nor_event_fails(self):
+        for p in (b"\x1a3abc", b"Start x", b"0123", b"\xff\xfe", b" -00;"):
+            self.assert_fails("record neither a line nor an event: 1", [p, uat_line()])
+
+    def test_an_unknown_event_word_is_not_printed(self):
+        text = self.assert_passes([b"evil\x1b[31m now", CLOCK])
+        self.assertIn("!! no messages: events: clock 1, other 1\n", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_t_is_held_to_the_interval_with_10_s_at_each_end(self):
+        for t in (T0 - 10, T0, T0 + 600, T0 + 610):
+            self.assert_passes([uat_line(t=t)])
+        for t in (T0 - 10.001, T0 + 610.001, 1):
+            self.assert_fails("t= outside the file's interval: 1 (first: record 1)", [uat_line(t=t)])
+        self.assert_fails("line with no t=: 1", [uat_line(tail=b"rssi=-3.0;")])
+
+    def test_the_interval_starts_at_the_second_the_file_was_opened(self):
+        name = "20261225T120400Z.1.uat-air.pcap"
+        self.assert_passes([uat_line(t=T0 + 240 - 10), uat_line(t=T0 + 600)], name=name)
+        self.assert_fails("t= outside", [uat_line(t=T0 + 229)], name=name)
+
+    def test_an_untrusted_clock_turns_a_t_outside_into_a_warning(self):
+        far = uat_line(t=T0 - 86400)
+        for event in (b"clock ref=0 name= stratum=0 state=UNSYNCED ref_age_s=9",
+                      b"clock unavailable reason=timeout"):
+            text = self.assert_passes([far, event])
+            self.assertIn("!! clock not trusted in this file: t= outside the file's interval: 1", text)
+            self.assert_fails("line of a wrong hex length", [uat_line(chars=40), event])  # only t= is excused
+        self.assert_fails("t= outside", [far, CLOCK])
+        self.assert_fails("t= outside", [far, CLOCK.replace(b"SYNCED", b"HOLDOVER")])
+
+    def test_the_start_event_and_the_name_must_agree(self):
+        self.assert_fails("start event whose stream= is not the name's (uat-air): 1",
+                          [b"start x 1 stream=uat-ground", uat_line()])
+        for start in (b"start x 1 source=y", b"start x 1 stream=beast", b"start x 1 stream=uat-air stream=uat-ground"):
+            self.assert_fails("start event with no 978 stream=: 1", [start, uat_line()])
+
+    def test_a_name_that_is_no_978_archive_name_fails(self):
+        for name in ("20261225T120000Z.beast.pcap", "x.pcap", "20261225T120000Z.uat-air.pcap.part"):
+            text = self.assert_fails("the name is not a 978 archive file's", [uat_line()], name=name)
+            self.assertIn("978 stream unknown", text)
+        self.assert_fails("not a real UTC second", [uat_line()], name="20261325T120000Z.uat-air.pcap")
+
+    def test_a_978_name_on_another_linktype_fails(self):
+        text = self.assert_fails("linktype 147, not 148", [uat_line()], linktype=147)
+        self.assertNotIn("abc123", text)
+
+    def test_a_torn_file_is_judged_to_its_last_whole_record(self):
+        name = "20261225T120000Z.uat-air.pcap.torn"
+        text = self.assert_fails("torn: a record cut short", [uat_line()] * 3, name=name, cut=5)
+        self.assertIn("2 records, 2 air lines", text)
+        self.assertNotIn("dump978's form", text)
+        self.assert_passes([uat_line()], name=name)  # torn by name, whole in content
+        self.assert_passes([uat_line()], name="20261225T120000Z.uat-air.pcap.2.torn")
+
+    def test_a_quiet_file_warns(self):
+        text = self.assert_passes([CLOCK, META])
+        self.assertIn("!! no messages: events: clock 1; '!' lines 1\n", text)
+        self.assertIn("978 total: 1 file(s), 0 failing, 1 with no messages;", text)
+        self.assertIn("!! no messages: events: none\n", self.assert_passes([]))
+
+    def test_a_file_over_the_size_limit_is_not_parsed(self):
+        with mock.patch.object(extract, "MAX_UAT_FILE", 100):
+            text = self.assert_fails("too large: over 100 bytes", [uat_line()])
+        self.assertIn("0 records", text)
+
+    def test_a_mixed_set_judges_each_by_its_own_rules(self):
+        frame = beast(0x33, 1000, 40, df17(0x4840D6))
+        b = self.file([b"start test", frame], name="20261225T120000Z.beast.pcap", linktype=147)
+        alone = io.StringIO()
+        self.assertEqual(extract.decode_files([b], alone), 0)
+        self.assertNotIn("978 total", alone.getvalue())
+        u = self.file([uat_line()])
+        mixed = io.StringIO()
+        self.assertEqual(extract.decode_files([u, b], mixed), 0)
+        self.assertTrue(mixed.getvalue().startswith(alone.getvalue()))  # the 1090 part, unchanged
+        self.assertIn("978 total: 1 file(s), 0 failing", mixed.getvalue())
+        self.file([uat_line(chars=40)])  # the 978 file now fails: so does the run
+        self.assertEqual(extract.decode_files([u, b], io.StringIO()), 1)
+
+    def test_check_declines_a_978_file(self):
+        out = io.StringIO()
+        extract.check(self.file([uat_line()]), out)
+        self.assertIn("a 978 file (linktype 148)", out.getvalue())
+        self.assertNotIn("abc123", out.getvalue())
+
+    # --lines, as the command, since its stdout is what matters
+
+    def lines(self, path):
+        r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/adsb-extract"), "--lines", path],
+                           capture_output=True, timeout=60)
+        return r.returncode, r.stdout, r.stderr.decode()
+
+    def test_lines_writes_them_back_as_sent(self):
+        a, b = uat_line(0xABC123), uat_line(0xDEF456)
+        path = self.file([b"start x 1 stream=uat-air", META, a, CLOCK, b, a, b"stop reason=SIGTERM"])
+        self.assertEqual(self.lines(path), (0, b"\n".join([META, a, b, a, b""]), ""))
+
+    def test_lines_refuses_what_is_not_978(self):
+        path = self.file([beast(0x33, 1000, 40, df17(0x4840D6))], linktype=147, name="20261225T120000Z.beast.pcap")
+        code, out, err = self.lines(path)
+        self.assertEqual((code, out), (1, b""))
+        self.assertIn("not a 978 file (linktype 147, not 148)", err)
+        code, out, err = self.lines(os.path.join(self.tmp.name, "gone"))
+        self.assertEqual((code, out), (1, b""))
+        self.assertIn("unreadable", err)
+
+    def test_lines_of_a_torn_file_stop_at_the_last_whole_record(self):
+        code, out, err = self.lines(self.file([uat_line()] * 2, cut=5))
+        self.assertEqual((code, out), (1, uat_line() + b"\n"))
+        self.assertIn("torn: ", err)
+
+    def test_lines_leaves_out_what_would_not_be_one_line(self):
+        good = uat_line()
+        code, out, err = self.lines(self.file([good + b"\n" + good, good + b"\x1b[31m", b"\x1a3", good]))
+        self.assertEqual((code, out), (1, good + b"\n"))
+        self.assertIn("3 record(s) left out", err)
+
+    def test_lines_survives_a_reader_that_goes_away(self):
+        path = self.file([uat_line()] * 20000)  # past any pipe buffer
+        p = subprocess.Popen([sys.executable, "-B", str(ROOT / "tools/adsb-extract"), "--lines", path],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdout.read(10)
+        p.stdout.close()
+        err = p.stderr.read().decode()
+        p.stderr.close()
+        self.assertEqual(p.wait(timeout=60), 1)
+        self.assertIn("closed the pipe", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_lines_excludes_the_other_modes(self):
+        for argv in (["--lines", "a", "--decode", "b"], ["d", "2026-12-25T12:00:00Z", "--lines", "a"]):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
                 extract.main(argv)
             self.assertEqual(cm.exception.code, 2, argv)
