@@ -22,6 +22,8 @@
 #
 # 🔑 978 is a chain of its own. The recording readsb is given no 978 input, so no 978 frame has a
 #    path into the 1090 archive; the verify checks that. This step changes nothing of readsb's.
+#    The adsb.lol feed's readsb (14-feed-adsblol) is another process, which records nothing: it may
+#    read port 30978, and the verify knows it by its PID.
 #
 # Network: only for a missing package, or a stale stamp (a git fetch of the pin).
 #
@@ -67,6 +69,7 @@ TAR1090_DEFAULT=/etc/default/tar1090
 TAR1090_RUN=/run/tar1090
 TAR1090_URL_978=FILE://$UAT_JSON_DIR/aircraft.json
 READSB_DEFAULT=/etc/default/readsb
+FEED_UNIT=adsb-feed-adsblol.service    # 14-feed-adsblol's
 
 # The -dev and Soapy packages are those the stationary rig took on 2026-12-23 (its apt log), less
 # soapysdr-tools, which was for testing by hand. The module is what lets SoapySDR open an RTL-SDR;
@@ -694,6 +697,20 @@ connections_to_uat_port() {
     substr($5, length($5) - length(p) + 1) == p && (index($0, name) || index($0, pid))' <<<"$1"
 }
 
+# less_the_feed <connections> <readsb's PID> <the feed's PID>...: the connections, less each one that
+# only the adsb.lol feed's readsb holds. One that names any other process stays, and so does every
+# one of the recording readsb's.
+less_the_feed() {
+  local line rest p
+  while IFS= read -r line; do
+    rest=$line
+    for p in "${@:3}"; do
+      if [[ $p =~ ^[1-9][0-9]*$ && $p != "$2" ]]; then rest=${rest//"pid=$p,"/}; fi
+    done
+    if [[ -n $line && ( $rest == "$line" || $rest == *pid=* ) ]]; then printf '%s\n' "$line"; fi
+  done <<<"$1"
+}
+
 # show_journal <unit>: its last lines, for a failure. They can carry a stick's EEPROM strings,
 # which are untrusted: no control character gets through.
 show_journal() {
@@ -702,10 +719,11 @@ show_journal() {
   echo "----"
 }
 
-# verify_readsb_apart: 978 has no way into the recording readsb. ⛔ Neither the file nor readsb's
-# command line is printed.
+# verify_readsb_apart: 978 has no way into the recording readsb. A process named readsb that is not
+# readsb.service's counts as it, unless it is the adsb.lol feed's main process. ⛔ Neither the file
+# nor readsb's command line is printed.
 verify_readsb_apart() {
-  local pid out hits
+  local pid out hits feed feed_after
   [[ -r $READSB_DEFAULT ]] || die "$READSB_DEFAULT is missing; run setup/steps/10-decoder.sh first"
   if grep -qF uat_in "$READSB_DEFAULT"; then
     die "$READSB_DEFAULT has uat_in: readsb would put 978 into the 1090 archive. Run setup/steps/10-decoder.sh, which rewrites the file"
@@ -714,10 +732,14 @@ verify_readsb_apart() {
   if [[ $pid =~ ^[1-9][0-9]*$ ]] && grep -qaF uat_in "/proc/$pid/cmdline" 2>/dev/null; then
     die "the running readsb (PID $pid) was started with uat_in: it would put 978 into the 1090 archive. Run setup/steps/10-decoder.sh"
   fi
+  # The feed's PID before and after the look: it may restart in between.
+  feed=$(systemctl show -p MainPID --value "$FEED_UNIT" 2>/dev/null) || feed=0
   out=$(ss -tnpH 2>&1) || die "ss -tnpH failed: $out"
+  feed_after=$(systemctl show -p MainPID --value "$FEED_UNIT" 2>/dev/null) || feed_after=0
   hits=$(connections_to_uat_port "$out" readsb "$pid")
+  hits=$(less_the_feed "$hits" "$pid" "$feed" "$feed_after")
   [[ -z $hits ]] || die "readsb is connected to port $UAT_PORT, dump978's: $hits. It would put 978 into the 1090 archive; check: systemctl cat readsb"
-  pass "readsb has no 978 input: no uat_in in $READSB_DEFAULT or its command line, and no connection to port $UAT_PORT"
+  pass "the recording readsb has no 978 input: no uat_in in $READSB_DEFAULT or its command line, and no connection to port $UAT_PORT"
 }
 
 # verify_no_uat: nothing of this step's 978 runs, will start, or holds a stick.

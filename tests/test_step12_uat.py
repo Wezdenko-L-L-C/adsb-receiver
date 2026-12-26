@@ -790,6 +790,52 @@ class Verify(Harness):
             self.assertIn("5002", self.ok(
                 f"connections_to_uat_port '{sky}{bad.format(name, pid)}' readsb 7").stdout)
 
+    def apart(self, *lines, readsb="7", feed="8", then=None):
+        """verify_readsb_apart with these holders of connections to dump978's port, one line each."""
+        (self.t / "pid/readsb").write_text(f"{readsb}\n")
+        (self.t / "pid/adsb-feed-adsblol").write_text(f"{feed}\n")
+        (self.t / "ss-tnpH").write_text("".join(
+            f"ESTAB 0 0 127.0.0.1:500{i} 127.0.0.1:30978 users:({users})\n" for i, users in enumerate(lines)))
+        # then: the feed's PID once ss has been read.
+        ss = f'ss() {{ command ss "$@"; echo {then} >"$T/pid/adsb-feed-adsblol"; }}; ' if then else ""
+        return self.bash(ss + "READSB_DEFAULT=/dev/null; verify_readsb_apart")
+
+    def test_the_feeds_readsb_may_read_the_port(self):
+        # PIDs above the kernel's limit, so that no real process's command line is read.
+        sky, feed = '("skyaware978",pid=5000077,fd=5)', '("readsb",pid=5000008,fd=5)'
+        for then in (None, "5000009"):
+            with self.subTest(then):
+                r = self.apart(sky, feed, readsb="5000007", feed="5000008", then=then)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("the recording readsb has no 978 input", r.stdout)
+        # It was restarted as ss looked: the PID after is the one ss saw.
+        r = self.apart(feed, readsb="5000007", feed="5000006", then="5000008")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_recorder_is_refused_while_the_feed_reads_the_port(self):
+        feed, rec = '("readsb",pid=5000008,fd=5)', '("readsb",pid=5000007,fd=9)'
+        renamed, stray = '("other",pid=5000007,fd=9)', '("readsb",pid=5000080,fd=9)'
+        for lines, pids in (((feed, rec), {}), ((rec, feed), {}), ((feed, renamed), {}),
+                            ((f"{feed},{rec}",), {}), ((feed, stray), {}),
+                            # No main process of readsb's, or none of the feed's, is known.
+                            ((feed, rec), {"readsb": "0"}), ((feed,), {"feed": "0"}), ((feed,), {"feed": ""}),
+                            # One PID given for both is the recorder's.
+                            ((rec,), {"feed": "5000007"})):
+            with self.subTest(lines=lines, pids=pids):
+                r = self.apart(*lines, **{"readsb": "5000007", "feed": "5000008", **pids})
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("is connected to port 30978", r.stderr)
+
+    def test_a_recorder_started_with_uat_in_is_refused_while_the_feed_reads_the_port(self):
+        p = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(120)", "uat_in"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        while b"uat_in" not in pathlib.Path(f"/proc/{p.pid}/cmdline").read_bytes():
+            time.sleep(0.01)
+        r = self.apart('("readsb",pid=5000008,fd=5)', readsb=str(p.pid), feed="5000008")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("was started with uat_in", r.stderr)
+
     def test_uat_in_in_readsbs_file_fails(self):
         f = self.t / "readsb"
         f.write_text('NET_OPTIONS="--net-connector 127.0.0.1,30978,uat_in"\n')
