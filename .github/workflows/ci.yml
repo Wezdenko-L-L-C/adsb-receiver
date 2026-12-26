@@ -82,6 +82,10 @@ jobs:
         #   - test_adsb_uploader.py: bin/adsb-uploader against a fake rclone over a local directory
         #     standing for the store: closed files only, the mirror layout, and a local copy deleted
         #     only when the store holds it once with the same size and MD5;
+        #   - test_step14_feed.py: setup/steps/14-feed-adsblol.sh's feeders.adsblol.enabled, off unless
+        #     true on either role; what turning the feed on and off installs and removes, on a stub
+        #     systemctl; the feeder UUID made once and then kept; the verify's reading of ss; and
+        #     the feed unit's render, which sends no position (needs bash and python3-yaml);
         #   - test_clock_agreement.py: the clock's state word and error bound, as bin/adsb-slate,
         #     bin/adsb-writer and bin/clock-preflight each compute them, held to one answer on the
         #     same fixtures; clock-preflight run as the test's user against a stubbed chronyc

@@ -107,11 +107,22 @@ archive:
   min_free_gb: 20             # start expiring early rather than hitting zero
 
 feeders:
-  # ⚠️ Planned: no code reads this block yet, and no feeder client is
-  #    installed by any step.
   # ⛔ Credentials — never commit real values.
   # ℹ️ Feeding usually earns a better API allowance than registering alone, and
   #    it is the rent for a public good this kind of project leans on.
+  # Added 2026-12-25: adsb.lol is the one feed built (setup/steps/14-feed-adsblol.sh).
+  #    It sends the rig's BEAST, reduced, under the rig's own UUID
+  #    (/etc/adsb-receiver/adsblol-uuid, made on the rig when first turned on). The rig's
+  #    position is not sent, but may be estimated from reception times and signal
+  #    levels, which go out unencrypted. There is no MLAT. No account or key is needed to feed.
+  # ⭐ Off by default on both rigs: an absent or null `enabled` means false. Set
+  #    true to feed; read adsb.lol's terms for the data it is sent first.
+  #    Anything but true or false gets a warning and counts as false: the feed is
+  #    stopped and removed, and the update still goes through.
+  adsblol:
+    enabled: false
+  # ⚠️ Planned: no code reads the blocks below yet, and no step installs their
+  #    feeder clients.
   opensky:
     enabled: false
     username: null

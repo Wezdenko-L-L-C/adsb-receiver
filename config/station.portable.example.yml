@@ -100,6 +100,21 @@ archive:
   #    data off the drive (PLAN §9m), and the min_free_gb backstop above is the
   #    only other deletion.
 
+feeders:
+  # Added 2026-12-25: adsb.lol is the one feed built (setup/steps/14-feed-adsblol.sh).
+  #    It sends the rig's BEAST, reduced, under the rig's own UUID
+  #    (/etc/adsb-receiver/adsblol-uuid, made on the rig when first turned on). The rig's
+  #    position is not sent, but may be estimated from reception times and signal
+  #    levels, which go out unencrypted. There is no MLAT, which needs a receiver that stays put.
+  # ⭐ Off by default on both rigs: an absent or null `enabled` means false.
+  #    Anything but true or false gets a warning and counts as false: the feed is
+  #    stopped and removed, and the update still goes through.
+  # ⚠️ Think twice before turning it on here: this rig's link may be a phone's
+  #    metered hotspot, and the at-home and metered-link guards are
+  #    not built. The feed is a steady trickle while aircraft are in range.
+  adsblol:
+    enabled: false
+
 uploader:
   # ⛔ THIS DOES NOT UPLOAD IN THE FIELD. There is no network out there. It
   #    spools batches to disk for the whole session and ships them the next

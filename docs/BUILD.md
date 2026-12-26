@@ -535,7 +535,7 @@ question is decided, so nothing
 installs it on this rig yet~~. `tools/adsb-extract` runs on a workstation, on pulled files.*
 *Corrected 2026-12-23: step 40 has run on both rigs since 2026-11-22 ([§8](#8-build-order)).*
 *Added 2026-12-25: with `dongles.uat` set, step 42 also records `dump978-fa`'s output to the archive drive,
-in `uat-air/` and `uat-ground/`. Not yet run on a rig.*
+in `uat-air/` and `uat-ground/`. ~~Not yet run on a rig.~~ Running on a home stationary since the same day.*
 
 📋 **~~The uploader, the archive writer and the extractor do not exist here yet.~~** *Corrected
 2026-10-10: ~~the uploader does not exist here yet;~~ the archive writer and the extractor do (above).*
@@ -674,6 +674,9 @@ on the other rig `update.sh` skips it.*
   `dongles.uat`: `dump978-fa` and `skyaware978`, built from source at a pinned commit, and `tar1090`'s
   two 978 keys. With the key null or absent it installs nothing. *Added 2026-12-25; ~~not yet run on a
   rig~~ running on a Pi 5 since the same day.*
+- `14-feed-adsblol`: feeds adsb.lol from a second, radio-less `readsb`, on a rig whose `station.yml`
+  sets `feeders.adsblol.enabled: true` ([§9](#9--the-archive-and-feeding)). Off by default on both rigs,
+  and then it installs nothing. *Added 2026-12-25; not yet run on a rig.*
 - `15-stationary-position` 🏠: `bin/adsb-position`, a socket-activated responder that serves
   `station.yml`'s position to readsb on `127.0.0.1:2947` in gpsd's protocol. *Added 2026-11-22;
   step 4b below.*
@@ -682,14 +685,15 @@ on the other rig `update.sh` skips it.*
   timer. *Added 2026-11-22.*
 - `30-archive-drive`: mounts the archive drive (a USB drive, or an NVMe partition) and installs `bin/archive-preflight`; after the
   clock step and before the writer. It never formats. *Both rigs since 2026-11-22 (was 🎒).* *Added
-  2026-12-25; not yet run on a rig:* it gives the drive's top folder to root, with read and enter alone for
+  2026-12-25; ~~not yet run on a rig~~ on both home rigs since the same day, where no repair has been seen:* it gives the drive's top folder to root, with read and enter alone for
   everyone else, and so does `archive-preflight` at each run.
 - `40-archive-writer`: `bin/adsb-writer` and its unit. *Both rigs since 2026-11-22 (was 🎒).*
 - `42-uat-writer`: records 978 UAT, on a rig whose `station.yml` gives the 978 stick's serial in
   `dongles.uat`: two more instances of `bin/adsb-writer`, into `uat-air/` and `uat-ground/` beside `beast/`.
   With the key null or absent it installs nothing, except on a rig that has recorded 978 before: there it
   installs a 10-minute job that deletes the leftover 978 files, oldest first, when the drive runs low.
-  *Added 2026-12-25; not yet run on a rig.*
+  *Added 2026-12-25; ~~not yet run on a rig~~ run on both home rigs the same day, and recording on
+  a home stationary. The 10-minute job has not been seen on a rig.*
 - `45-uploader` 🏠: `bin/adsb-uploader` and its 10-minute timer, which copy closed files to the
   store, check each, and delete the local copy. Off until `uploader.enabled` is true. *Added
   2026-11-22; step 4b below.*
@@ -712,7 +716,8 @@ on the other rig `update.sh` skips it.*
 - `75-stationary-health` 🏠: the health sender, `bin/adsb-health`, and its 5-minute timer, which post
   alerts to Discord and a heartbeat to healthchecks.io. You paste the two URLs by hand into
   `/etc/adsb-receiver/health.secrets`. *Added 2026-12-25; on the home rigs since 2026-12-23. With
-  `dongles.uat` set it also has two 978 alerts, not yet run on a rig.*
+  `dongles.uat` set it also has two 978 alerts, ~~not yet run on a rig~~ both seen to open and close on
+  a home stationary the same day.*
 - `80-portable-slate` 🎒: the field display, `bin/adsb-slate`, which draws the camera slate on
   tty1, the HDMI console, in place of tty1's login prompt.
 
@@ -1017,3 +1022,27 @@ keep. Budget roughly **~200 MB/day compressed** for a busy US metro at 1 Hz, or 
 
 ℹ️ **Feed anyway.** It earns allowance for occasional lookups, and it is the rent for a public good
 this kind of project leans on.
+
+**adsb.lol is the feed that is built** (`setup/steps/14-feed-adsblol.sh`, added 2026-12-25). A
+second, radio-less `readsb` reads the rig's own BEAST on `127.0.0.1:30005` and sends it, reduced,
+to `feed.adsb.lol:30004` under the rig's UUID (`/etc/adsb-receiver/adsblol-uuid`, made when
+the feed is first turned on, and kept). Its feed client (github.com/adsblol/feed, read 2026-11-25) asks for no
+account or key. The rig's position is not sent, but adsb.lol, or anyone on the path, may be able to
+estimate it: reception times and signal levels go out unencrypted. There is no MLAT: adsb.lol's MLAT client takes the exact
+antenna position, which it sends to adsb.lol, and wants a receiver that stays put.
+
+- **Off by default, on both rigs** (ruled 2026-12-25). To feed, set `feeders.adsblol.enabled: true` in
+  `/etc/adsb-receiver/station.yml` and run `sudo setup/steps/14-feed-adsblol.sh`. ⚠️ On the 🎒 portable
+  the link may be a metered hotspot.
+- **To stop:** set it to `false` and run the step again. It stops and removes the feed's unit and keeps
+  the UUID, so the rig is the same station if the feed is turned on again.
+- **A problem with the feed is a warning, and the update still goes through** (ruled 2026-12-25). If
+  the feed's unit does not enable, start, stay active or connect to the rig's own `readsb`, the step
+  warns and passes. A setting it cannot use (`enabled: "no"` in quotes, `feeders: true`) gets a
+  warning and counts as off, so a feed that was on is stopped and removed. ⚠️ So read the step's
+  output for `WARNING`: a pass alone does not show that the feed runs.
+- ✅ **To confirm:** `sudo setup/steps/14-feed-adsblol.sh --verify` prints whether the connection
+  to port 30004 is up. adsb.lol's own view: its docs (adsb.lol/docs/feeders-only/my-map, read
+  2026-11-25) say `https://my.adsb.lol`, "accessed by your IP, redirects you to your own
+  subdomain". So ask it from the rig, `curl -sI https://my.adsb.lol | grep -i '^location'`, and open
+  the address it gives from anywhere. ⚠️ Belief: that redirect is not yet seen from a rig.
