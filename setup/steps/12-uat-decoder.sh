@@ -32,11 +32,8 @@
 # ⚠️ A rollback by update.sh does not undo what this step made (PLAN §9f): the units, the udev rule
 #    and tar1090's two lines stay, and status.json's leftovers_possible names the step.
 #
-# What has run: nothing of this step on a rig. On the stationary rig, by hand, 2026-12-23 and 24
-# (PLAN's rig checks): both programs at this pin, dump978 under part of the sandbox, and the
-# ownership of the stick with `nobody` and a chown. Not the udev rule, the dump978 user, or either unit as root.
-# On the build machine, 2026-12-25 (x86-64, Ubuntu 26.04): the pin built with this step's make
-# line, and the exit codes the units' comments give were seen.
+# What has run on hardware is recorded in PLAN, not here (PLAN §9c: no script carries a "tested
+# on" header).
 
 set -euo pipefail
 # shellcheck source=setup/lib.sh

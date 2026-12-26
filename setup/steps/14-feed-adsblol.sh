@@ -3,7 +3,9 @@
 #
 # 14-feed-adsblol: feed adsb.lol from this rig. A second readsb, with no radio,
 # reads the rig's own readsb's BEAST output on 127.0.0.1:30005 and sends it on,
-# reduced, to feed.adsb.lol:30004 under this rig's own UUID. BUILD.md §9
+# reduced, to feed.adsb.lol:30004 under this rig's own UUID. Where station.yml
+# has a usable 978 stick (dongles.uat), it reads dump978-fa's messages on
+# 127.0.0.1:30978 too, and sends those aircraft as well. BUILD.md §9
 # ("Feed anyway"); station.yml's feeders.adsblol: block.
 #
 # ⭐ Off by default on both roles (ruled 2026-12-25): the feed runs only when
@@ -17,6 +19,16 @@
 #   - any other value, or a feeders: or adsblol: that is not a block (feeders:
 #     true): a warning that names it and the fix, then as off, as 12-uat-decoder
 #     does with an unusable serial. So a feed that was on is stopped and removed.
+#
+# ⭐ 978 follows dongles.uat (ruled 2026-12-25), with no key of its own here.
+# Whether there is a 978 stick is lib.sh's choose_uat, the decision steps 12 and
+# 42 act on, asked only when the feed is on:
+#   - no usable serial: the unit is the 1090-only one, to the byte.
+#   - usable, its stick in or out: the unit has the 978 connector. A stick that
+#     is out for a while changes no unit: readsb redials.
+#   - that answer changed since (dongles.uat set or cleared, a second stick with
+#     the 978 serial, readsb holding that stick): the unit renders differently,
+#     so the next run installs it and restarts the feed.
 #
 # ⭐ A feed that does not work is a warning, and the step passes (ruled
 # 2026-12-25), so an update still goes through: the unit not enabled, not
@@ -61,6 +73,15 @@
 #                              so it listens on nothing; this keeps it so.
 #       --net-connector 127.0.0.1,30005,beast_in
 #                              the rig's readsb's BEAST out (step 10).
+#       --net-connector 127.0.0.1,30978,uat_in
+#                              only with 978 on: dump978-fa's raw port (step
+#                              12). readsb turns each aircraft line into Mode S
+#                              messages marked as from 978, which go out with
+#                              the rest, and drops ground-station lines
+#                              (net_io.c, decodeUatMessage; uat2esnt.c,
+#                              frame_to_esnt). Seen on the build machine,
+#                              2026-12-25, at step 10's pin, fed from a
+#                              recording; ⚠️ not yet on a rig.
 #       --net-connector feed.adsb.lol,30004,beast_reduce_plus_out
 #                              adsb.lol's feed, as its client writes it
 #                              (configure.sh, TARGET, read 2026-11-25; its
@@ -81,22 +102,29 @@
 #     nothing. AF_UNIX stays allowed for name lookups (glibc's NSS modules);
 #     readsb's getaddrinfo sets no AI_ADDRCONFIG, so no netlink (net_io.c).
 #     The rest of the sandbox is 12-uat-decoder's common_sandbox, less its
-#     localhost-only address filter. ⚠️ Not yet run with readsb.
-#     Restart=always, 30 s apart; readsb itself redials a dropped connection
-#     every --net-connector-delay (15 s), so a rig with no network, or a restart
-#     of step 10's readsb, only pauses the feed.
+#     localhost-only address filter. Run on a home stationary since
+#     2026-12-25, 1090 only; ⚠️ not yet with the 978 connector.
+#     Restart=always, 30 s apart; readsb itself redials a dropped connection, at
+#     most --net-connector-delay (15 s) apart, so a rig with no network, or a restart
+#     of step 10's readsb, only pauses the feed. The 978 connection is redialed
+#     the same way and apart from the 1090 one, so the unit names dump978-fa in
+#     no After=, Wants= or Requires=: with it down, the feed sends 1090.
 #   ⛔ No MLAT. adsb.lol's MLAT client needs the receiver's exact position
 #      (mlat-client --lat --lon --alt) and a receiver that stays put; it is
 #      not built here (ruled 2026-12-25: none).
 #
 # ⛔ The verify never judges the network (PLAN §9c): whether the feed is
 #    connected to adsb.lol is printed, not judged, since a rig with no network
-#    is not a broken install.
+#    is not a broken install. Its 978 connection is printed, not judged, too:
+#    whether 978 flows is step 12's to say.
 #
 # ⚠️ A rollback to a tree without this step leaves the unit installed and
 #    feeding (update.sh, rollback.leftovers_possible), whatever station.yml says.
 #    To remove it by hand: systemctl disable --now adsb-feed-adsblol.service,
 #    then delete the unit file.
+#    A rollback to a tree whose 12-uat-decoder does not know this feed stops at
+#    that step's verify while the feed reads 30978. So that change to step 12 was
+#    released first, on its own (ruled 2026-12-25).
 #
 # What has run on hardware is recorded in PLAN, not here (PLAN §9c: no script
 # carries a "tested on" header).
@@ -119,6 +147,7 @@ SERVICE=adsb-feed-adsblol.service
 FEED_HOST=feed.adsb.lol
 FEED_PORT=30004
 LOCAL_BEAST=127.0.0.1,30005
+UAT_PORT=30978    # dump978-fa's raw port, as step 12 sets it
 UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 
 WORK=$(mktemp -d)
@@ -264,7 +293,10 @@ ensure_uuid() {
   fi
 }
 
+# render_service: the feed's unit. 978 adds one connector to it and changes nothing else (the header).
 render_service() {
+  local uat=''
+  if [[ -n $UAT_SERIAL ]]; then uat=" --net-connector 127.0.0.1,$UAT_PORT,uat_in"; fi
   cat >"$WORK/$SERVICE" <<EOF
 # Rendered by setup/steps/14-feed-adsblol.sh. Do not edit; re-run the step.
 # A radio-less readsb that sends this rig's BEAST, reduced, to adsb.lol under
@@ -276,7 +308,7 @@ Wants=network-online.target
 After=network-online.target readsb.service
 
 [Service]
-ExecStart=$READSB_BIN --device-type none --net --net-bind-address 127.0.0.1 --net-connector $LOCAL_BEAST,beast_in --net-connector $FEED_HOST,$FEED_PORT,beast_reduce_plus_out --net-beast-reduce-interval 0.5 --uuid-file $UUID_FILE --quiet
+ExecStart=$READSB_BIN --device-type none --net --net-bind-address 127.0.0.1 --net-connector $LOCAL_BEAST,beast_in$uat --net-connector $FEED_HOST,$FEED_PORT,beast_reduce_plus_out --net-beast-reduce-interval 0.5 --uuid-file $UUID_FILE --quiet
 Restart=always
 RestartSec=30
 DynamicUser=yes
@@ -530,7 +562,16 @@ verify() {
   fi
   if [[ -n $reason ]]; then feed_fault "$reason"; fi
 
-  # 5. The leg to adsb.lol, printed, never judged (the header).
+  # 5. The 978 leg and the leg to adsb.lol, printed, never judged (the header).
+  if [[ -z $UAT_SERIAL ]]; then
+    log "no 978 in the feed: $UAT_WHY"
+  elif grep -Eq "[[:space:]]127\.0\.0\.1:$UAT_PORT([[:space:]]|$)" <<<"$conns"; then
+    log "connected to dump978-fa on 127.0.0.1:$UAT_PORT: 978 is in the feed"
+  elif [[ -n $FEED_PROBLEM ]]; then
+    log "not connected to dump978-fa on 127.0.0.1:$UAT_PORT"
+  else
+    log "not connected to dump978-fa on 127.0.0.1:$UAT_PORT, so no 978 is sent for now; readsb redials at most 15 s apart, and the 1090 feed does not wait for it. See setup/steps/12-uat-decoder.sh --verify"
+  fi
   if grep -Eq ":$FEED_PORT([[:space:]]|$)" <<<"$conns"; then
     log "connected to adsb.lol's feed port $FEED_PORT"
   elif [[ -n $FEED_PROBLEM ]]; then
@@ -547,6 +588,7 @@ verify() {
 }
 
 read_enabled
+if [[ $ENABLED == true ]]; then choose_uat; fi
 if ((VERIFY_ONLY == 0)); then
   install_step
 fi

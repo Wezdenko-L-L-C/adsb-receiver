@@ -5,7 +5,8 @@
 # once and then kept; the unit's render, which must send no position; the verify in each state; a
 # unit or UUID file dated ahead of the clock, which the install dates now, with one restart; and
 # which faults only warn (a feed that does not work or is stale, a setting that cannot be used) and
-# which fail.
+# which fail. And 978: what dongles.uat adds to the unit, when, and that dump978-fa being down is
+# never a fault.
 #
 # The step itself is not run: it needs root and systemd. The test takes every function and constant
 # of the step, as written, and runs them under setup/lib.sh with set -euo pipefail. The paths point
@@ -68,7 +69,7 @@ class Harness(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.t = t = pathlib.Path(tmp.name).resolve()
-        for d in ("etc", "work", "bin", "units"):
+        for d in ("etc", "work", "bin", "units", "usb"):
             (t / d).mkdir()
         for name, body in STUBS.items():
             p = t / "bin" / name
@@ -86,7 +87,7 @@ class Harness(unittest.TestCase):
         self.harness.write_text(
             "set -euo pipefail\n"
             f"source {ROOT / 'setup/lib.sh'}\n"
-            f"ADSB_ETC={t}/etc ADSB_REPO={t}/none\n"
+            f"ADSB_ETC={t}/etc ADSB_REPO={t}/none USB_DEVICES={t}/usb USB_NODES={t}/nodes\n"
             + consts.group(0) + "".join(funcs).replace("root:root", me) +
             # sleep(1) stands for readsb: a real process, whose /proc/PID/exe is this.
             f"CHANGED=0 ENABLED=false OFF_WHY= FEED_PROBLEM= WORK={t}/work UNIT_DIR={t}/units\n"
@@ -406,7 +407,7 @@ class Ahead(Harness):
                 self.assertEqual(self.time_of(name), 1800000000)
 
     def test_verify_skips_a_file_dated_ahead_and_writes_nothing(self):
-        tail = "\nread_enabled\nif ((VERIFY_ONLY == 0))"
+        tail = "\nread_enabled\nif [[ $ENABLED == true ]]; then choose_uat; fi\n"
         tail += STEP.read_text().split(tail)[1]
         for name in self.files:
             with self.subTest(name):
@@ -573,6 +574,142 @@ class Render(Harness):
             self.assertNotIn(banned, ex)
         self.assertIn("DynamicUser=yes", unit)
         self.assertIn("PrivateDevices=yes", unit)
+
+
+class Uat(Harness):
+    """978 in the feed: dongles.uat, read by lib.sh's choose_uat."""
+    CONNECTOR = " --net-connector 127.0.0.1,30978,uat_in"
+    MAIN = "\nread_enabled\nif [[ $ENABLED == true ]]; then choose_uat; fi\n"
+
+    def setUp(self):
+        super().setUp()
+        self.main = "VERIFY_ONLY=0\n" + self.MAIN + STEP.read_text().split(self.MAIN)[1]
+
+    def dongles(self, uat=None, adsb='"1090"', enabled="true"):
+        self.station(enabled)
+        with open(self.t / "etc/station.yml", "a") as fh:
+            fh.write(f"dongles:\n  adsb: {adsb}\n" + (f"  uat: {uat}\n" if uat else ""))
+
+    def stick(self, dev, serial):
+        d = self.t / "usb" / dev
+        d.mkdir()
+        for name, text in (("idVendor", "0bda"), ("idProduct", "2832"), ("serial", serial)):
+            (d / name).write_text(text + "\n")
+
+    def run_step(self, **env):
+        """The step's own last lines, install and verify; returns the run and what it asked of systemctl."""
+        (self.t / "calls").write_text("")
+        r = self.ok(self.main, **env)
+        return r, (self.t / "calls").read_text().splitlines()
+
+    def rendered(self):
+        self.run_step()
+        return self.unit.read_text()
+
+    def test_without_978_the_unit_is_the_one_before_978(self):
+        self.dongles()
+        off = self.rendered()
+        sleep = os.path.realpath("/usr/bin/sleep")
+        self.assertIn(
+            f"\nExecStart={sleep} --device-type none --net --net-bind-address 127.0.0.1 "
+            "--net-connector 127.0.0.1,30005,beast_in "
+            "--net-connector feed.adsb.lol,30004,beast_reduce_plus_out "
+            f"--net-beast-reduce-interval 0.5 --uuid-file {self.uuid} --quiet\n", off)
+        self.assertNotIn("30978", off)
+        self.assertNotIn("dump978", off)
+        for uat in ("null", '""'):
+            with self.subTest(uat):
+                self.dongles(uat)
+                self.assertEqual(self.rendered(), off)
+
+    def test_978_adds_one_connector_and_nothing_else(self):
+        self.dongles()
+        off = self.rendered()
+        self.stick("3-2", "978")
+        self.dongles('"978"')
+        on = self.rendered()
+        self.assertEqual(on.count(self.CONNECTOR), 1)
+        self.assertEqual(on.replace(self.CONNECTOR, ""), off)
+
+    def test_the_sandbox_lets_the_feed_reach_loopback(self):
+        self.dongles('"978"')
+        unit = self.rendered()
+        self.assertRegex(unit, r"(?m)^RestrictAddressFamilies=.*\bAF_INET\b")
+        for banned in ("IPAddressDeny", "PrivateNetwork", "SocketBindDeny"):
+            self.assertNotIn(banned, unit)
+
+    def test_a_serial_that_cannot_be_used_counts_as_off(self):
+        self.dongles()
+        off = self.rendered()
+        for uat in ('"9 78"', '"-978"', "[978]", '"1090"', '"10901"', '"x1090"'):
+            with self.subTest(uat):
+                self.dongles(uat)
+                self.assertEqual(self.rendered(), off)
+        self.dongles('"978"')
+        self.stick("3-1", "978")
+        self.stick("3-2", "978")
+        self.assertEqual(self.rendered(), off)
+
+    def test_a_stick_that_is_out_keeps_the_connector_and_restarts_nothing(self):
+        self.stick("3-2", "978")
+        self.dongles('"978"')
+        on = self.rendered()
+        self.assertIn(self.CONNECTOR, on)
+        self.sockets(self.running(), "127.0.0.1:30005")
+        for there in (False, True):
+            with self.subTest(there):
+                a, b = self.t / "usb/3-2", self.t / "away"
+                b.rename(a) if there else a.rename(b)
+                self.assertEqual(self.run_step(ETIMES="0")[1], [])
+                self.assertEqual(self.unit.read_text(), on)
+
+    def test_turning_978_on_or_off_restarts_a_running_feed_once(self):
+        self.dongles()
+        self.run_step()
+        self.sockets(self.running(), "127.0.0.1:30005")
+        for uat, there in (('"978"', True), (None, False)):
+            with self.subTest(uat):
+                self.dongles(uat)
+                self.assertEqual(self.run_step(ETIMES="0")[1], ["daemon-reload", f"restart {UNIT}"])
+                self.assertEqual(self.CONNECTOR in self.unit.read_text(), there)
+                self.assertEqual(self.run_step(ETIMES="0")[1], [])
+
+    def test_dump978_down_is_a_note_and_the_step_passes(self):
+        self.stick("3-2", "978")
+        self.dongles('"978"')
+        self.run_step()
+        pid = self.running()
+        self.sockets(pid, "127.0.0.1:30005")
+        r = self.run_step(ETIMES="0")[0]
+        self.assertIn("not connected to dump978-fa on 127.0.0.1:30978", r.stdout)
+        self.assertIn("installed and running", r.stdout)
+        self.assertEqual(r.stderr, "")
+        self.sockets(pid, "127.0.0.1:30005", "127.0.0.1:30978")
+        r = self.run_step(ETIMES="0")[0]
+        self.assertIn("==> connected to dump978-fa on 127.0.0.1:30978", r.stdout)
+        self.assertEqual(r.stderr, "")
+
+    def test_978_up_does_not_hide_a_1090_leg_that_is_down(self):
+        self.stick("3-2", "978")
+        self.dongles('"978"')
+        self.run_step()
+        self.sockets(self.running(), "127.0.0.1:30978")
+        self.warns(self.main, "has no connection to readsb's BEAST out", ETIMES="0")
+
+    def test_a_feed_with_a_problem_is_not_said_to_redial_978(self):
+        self.stick("3-2", "978")
+        self.dongles('"978"')
+        self.run_step()
+        self.sockets(self.running())
+        r = self.run_step(ETIMES="0")[0]
+        self.assertIn("==> not connected to dump978-fa on 127.0.0.1:30978\n", r.stdout)
+        self.assertNotIn("the 1090 feed does not wait", r.stdout)
+
+    def test_with_the_feed_off_dongles_uat_is_not_judged(self):
+        self.dongles('"9 78"', enabled="false")
+        r, calls = self.run_step()
+        self.assertEqual((r.stderr, calls), ("", []))
+        self.assertFalse(self.unit.exists())
 
 
 if __name__ == "__main__":

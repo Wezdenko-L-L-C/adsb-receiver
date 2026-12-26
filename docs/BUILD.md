@@ -676,7 +676,8 @@ on the other rig `update.sh` skips it.*
   rig~~ running on a Pi 5 since the same day.*
 - `14-feed-adsblol`: feeds adsb.lol from a second, radio-less `readsb`, on a rig whose `station.yml`
   sets `feeders.adsblol.enabled: true` ([§9](#9--the-archive-and-feeding)). Off by default on both rigs,
-  and then it installs nothing. *Added 2026-12-25; not yet run on a rig.*
+  and then it installs nothing. *Added 2026-12-25; ~~not yet run on a rig~~ feeding from a home
+  stationary since the same day, 1090 only.*
 - `15-stationary-position` 🏠: `bin/adsb-position`, a socket-activated responder that serves
   `station.yml`'s position to readsb on `127.0.0.1:2947` in gpsd's protocol. *Added 2026-11-22;
   step 4b below.*
@@ -1031,6 +1032,11 @@ account or key. The rig's position is not sent, but adsb.lol, or anyone on the p
 estimate it: reception times and signal levels go out unencrypted. There is no MLAT: adsb.lol's MLAT client takes the exact
 antenna position, which it sends to adsb.lol, and wants a receiver that stays put.
 
+**978 aircraft are sent too, where `dongles.uat` is set** to a usable serial (added 2026-12-25). The
+same feed process then also reads `dump978-fa` on `127.0.0.1:30978`; there is no separate switch.
+After setting or clearing `dongles.uat`, run steps 12 and 14 again. With the 978 stick out or its
+decoder down, the 1090 feed goes on. ⚠️ 978 in the feed is not yet run on a rig.
+
 - **Off by default, on both rigs** (ruled 2026-12-25). To feed, set `feeders.adsblol.enabled: true` in
   `/etc/adsb-receiver/station.yml` and run `sudo setup/steps/14-feed-adsblol.sh`. ⚠️ On the 🎒 portable
   the link may be a metered hotspot.
@@ -1042,7 +1048,7 @@ antenna position, which it sends to adsb.lol, and wants a receiver that stays pu
   warning and counts as off, so a feed that was on is stopped and removed. ⚠️ So read the step's
   output for `WARNING`: a pass alone does not show that the feed runs.
 - ✅ **To confirm:** `sudo setup/steps/14-feed-adsblol.sh --verify` prints whether the connection
-  to port 30004 is up. adsb.lol's own view: its docs (adsb.lol/docs/feeders-only/my-map, read
+  to port 30004 is up, and with `dongles.uat` set, the one to port 30978. adsb.lol's own view: its docs (adsb.lol/docs/feeders-only/my-map, read
   2026-11-25) say `https://my.adsb.lol`, "accessed by your IP, redirects you to your own
   subdomain". So ask it from the rig, `curl -sI https://my.adsb.lol | grep -i '^location'`, and open
   the address it gives from anywhere. ⚠️ Belief: that redirect is not yet seen from a rig.

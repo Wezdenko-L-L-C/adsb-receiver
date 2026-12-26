@@ -848,7 +848,7 @@ choose_uat() {
   if [[ -n $UAT_DEV ]]; then
     log "the 978 stick, serial $v, is $UAT_DEV"
   else
-    warn "THE 978 STICK IS NOT PLUGGED IN: no RTL-SDR on USB has the serial $v (sticks in: $(sticks_text)). 978 is set up and enabled all the same, and nothing is received until the stick is in; dump978-fa retries by itself, at most 2 minutes apart"
+    warn "THE 978 STICK IS NOT PLUGGED IN: no RTL-SDR on USB has the serial $v (sticks in: $(sticks_text)). 978 stays configured all the same, and nothing is received until the stick is in; dump978-fa retries by itself, at most 2 minutes apart"
   fi
 }
 

@@ -106,6 +106,7 @@ feeders:
   #    (/etc/adsb-receiver/adsblol-uuid, made on the rig when first turned on). The rig's
   #    position is not sent, but may be estimated from reception times and signal
   #    levels, which go out unencrypted. There is no MLAT, which needs a receiver that stays put.
+  #    Where dongles.uat gives a usable 978 stick, 978 aircraft are sent too.
   # ⭐ Off by default on both rigs: an absent or null `enabled` means false.
   #    Anything but true or false gets a warning and counts as false: the feed is
   #    stopped and removed, and the update still goes through.
